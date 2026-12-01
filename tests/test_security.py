@@ -160,3 +160,106 @@ def writer_is_tls(writer: asyncio.StreamWriter) -> bool:
     """Check whether a StreamWriter's transport is TLS-wrapped."""
     transport = writer.transport
     return hasattr(transport, "_ssl_protocol") and transport._ssl_protocol is not None
+
+
+class TestStableDeviceId:
+    @pytest.mark.asyncio
+    async def test_device_id_is_stable_peer_key(self, config: Config) -> None:
+        """A peer registering with device_id is keyed by device_id, not peer-N."""
+        server = RelayServer(config=config)
+        try:
+            port = await _start_server(server)
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            Message.write(writer, Message.relay_register(
+                device_id="dev-abc", device_name="Test"))
+            await writer.drain()
+            resp = await asyncio.wait_for(Message.from_reader(reader), timeout=5)
+            assert resp.type == MessageType.RELAY_REGISTER
+            assert "dev-abc" in server._peers
+            assert server._peers["dev-abc"].device_id == "dev-abc"
+            # No transient peer-N key left behind
+            assert not [k for k in server._peers if k.startswith("peer-")]
+            writer.close()
+        finally:
+            await _stop_server(server)
+
+    @pytest.mark.asyncio
+    async def test_reconnect_takes_over_with_same_id(self, config: Config) -> None:
+        """Reconnecting with the same device_id replaces the old connection
+        under the same key and keeps the session."""
+        server = RelayServer(config=config)
+        try:
+            port = await _start_server(server)
+            r1, w1 = await asyncio.open_connection("127.0.0.1", port)
+            Message.write(w1, Message.relay_register(device_id="dev-abc"))
+            await w1.drain()
+            resp1 = await asyncio.wait_for(Message.from_reader(r1), timeout=5)
+            session_id = resp1.payload["session_id"]
+            # Consume the device-list broadcast that follows registration
+            try:
+                await asyncio.wait_for(Message.from_reader(r1), timeout=1)
+            except (asyncio.TimeoutError, ConnectionError, ValueError):
+                pass
+
+            # Reconnect with the same device_id (old socket still open)
+            r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+            Message.write(w2, Message.relay_register(device_id="dev-abc"))
+            await w2.drain()
+            resp2 = await asyncio.wait_for(Message.from_reader(r2), timeout=5)
+            assert resp2.payload["session_id"] == session_id, \
+                "reconnected device must inherit its session"
+
+            assert "dev-abc" in server._peers
+            assert server._peers["dev-abc"].peer_id == "dev-abc"
+            assert server._sessions[session_id] == "dev-abc"
+            assert server._peers["dev-abc"] is server._peers["dev-abc"]
+            # Old socket closed by takeover (server side → EOF on reader)
+            await asyncio.sleep(0.2)
+            assert await asyncio.wait_for(r1.read(16), timeout=2) == b""
+            w2.close()
+        finally:
+            await _stop_server(server)
+
+    @pytest.mark.asyncio
+    async def test_no_device_id_keeps_transient_id(self, config: Config) -> None:
+        """Peers without device_id keep the transient peer-N identifier."""
+        server = RelayServer(config=config)
+        try:
+            port = await _start_server(server)
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            Message.write(writer, Message.relay_register())
+            await writer.drain()
+            resp = await asyncio.wait_for(Message.from_reader(reader), timeout=5)
+            assert resp.type == MessageType.RELAY_REGISTER
+            assert [k for k in server._peers if k.startswith("peer-")]
+            writer.close()
+        finally:
+            await _stop_server(server)
+
+    @pytest.mark.asyncio
+    async def test_pairing_uses_stable_ids(self, config: Config) -> None:
+        """Host and guest pairing references use device_id keys."""
+        server = RelayServer(config=config)
+        try:
+            port = await _start_server(server)
+            host_r, host_w = await asyncio.open_connection("127.0.0.1", port)
+            Message.write(host_w, Message.relay_register(device_id="host-dev"))
+            await host_w.drain()
+            resp = await asyncio.wait_for(Message.from_reader(host_r), timeout=5)
+            session_id = resp.payload["session_id"]
+
+            guest_r, guest_w = await asyncio.open_connection("127.0.0.1", port)
+            Message.write(guest_w, Message.relay_register(
+                device_id="guest-dev", session_id=session_id))
+            await guest_w.drain()
+            gresp = await asyncio.wait_for(Message.from_reader(guest_r), timeout=5)
+            assert gresp.payload.get("paired") is True
+
+            host = server._peers["host-dev"]
+            guest = server._peers["guest-dev"]
+            assert host.paired_peer_id == "guest-dev"
+            assert guest.paired_peer_id == "host-dev"
+            guest_w.close()
+            host_w.close()
+        finally:
+            await _stop_server(server)

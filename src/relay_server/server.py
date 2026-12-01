@@ -451,7 +451,7 @@ class RelayServer:
             self.metrics.on_error(500)
         finally:
             logger.debug("[%s] Entering _remove_peer from _handle_client finally block", peer_id)
-            self._remove_peer(peer_id)
+            self._remove_peer(peer_id, peer=peer)
             self.metrics.on_disconnection()
             logger.debug("[%s] Peer fully cleaned up (total_peers=%d)", peer_id, len(self._peers))
 
@@ -652,13 +652,13 @@ class RelayServer:
                 # solo il destinatario, il controllore resterebbe "paired"
                 # verso un peer fantasma e i nuovi join prenderebbero 409.
                 self._force_unpair(peer)
-                self._remove_peer(peer.peer_id)
+                self._remove_peer(peer.peer_id, peer=peer)
                 break
             except Exception as e:
                 logger.exception("[%s] ❌ Send failed: type=0x%02x (%s) err=%s",
                                  peer.peer_id, type_value, type_name, e)
                 self._force_unpair(peer)
-                self._remove_peer(peer.peer_id)
+                self._remove_peer(peer.peer_id, peer=peer)
                 break
 
     def _force_unpair(self, peer: RelayPeer) -> None:
@@ -676,8 +676,26 @@ class RelayServer:
             other.paired_peer_id = None
         peer.paired_peer_id = None
 
-    def _remove_peer(self, peer_id: str) -> None:
-        """Remove a peer and clean up associated state."""
+    def _remove_peer(self, peer_id: str, peer: RelayPeer | None = None) -> None:
+        """Remove a peer and clean up associated state.
+
+        Identity guard: if ``peer`` is provided and the registry entry for
+        ``peer_id`` now points at a *different* object (stable device-id
+        takeover replaced the connection), only the old socket is closed
+        and the replacement peer's state is left untouched.
+        """
+        current = self._peers.get(peer_id)
+        if peer is not None and current is not None and current is not peer:
+            logger.debug(
+                "[remove] Registry entry for '%s' was replaced (takeover); "
+                "only closing the old socket", peer_id,
+            )
+            try:
+                if peer.writer and not peer.writer.is_closing():
+                    peer.writer.close()
+            except Exception as e:
+                logger.debug("[%s] Error closing replaced writer: %s", peer_id, e)
+            return
         peer = self._peers.pop(peer_id, None)
         if peer is None:
             logger.debug("[remove] Peer '%s' not found in _peers (already removed? keys=%s)",
@@ -817,7 +835,7 @@ class RelayServer:
                         peer.writer.close()
                     except Exception:
                         pass
-                    self._remove_peer(pid)
+                    self._remove_peer(pid, peer=peer)
 
             # Clean expired sessions
             expired_count = self._auth.cleanup_expired()

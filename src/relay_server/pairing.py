@@ -8,6 +8,7 @@ on connection lifecycle and message routing, while pairing state
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,68 @@ class PairingManager:
         self.sessions: dict[str, str] = {}  # session_id → host_peer_id
         self.devices: dict[str, RelayPeer] = {}  # device_id → peer
 
+    # ── stable device identity ──────────────────────────────────────
+
+    def _rekey_to_device(self, peer: RelayPeer, device_id: str) -> None:
+        """Re-key ``peer`` from its transient ``peer-N`` id to ``device_id``.
+
+        Makes the peer identity stable across reconnects: a device always
+        shows up under the same id in ``_peers``, sessions and the dashboard.
+
+        If a previous connection for the same device is still registered,
+        the new connection silently *takes over*: it inherits the session
+        and any active pairing, and the old socket is closed. The peer id
+        ``peer-N`` remains reserved for connections without a ``device_id``.
+        """
+        s = self.server
+        old = s._peers.get(device_id)
+        if old is not None and old is not peer:
+            logger.warning(
+                "Device %s reconnected: replacing old connection (%s) — takeover",
+                device_id, old.peer_id,
+            )
+            # Inherit session
+            if old.session_id:
+                peer.session_id = old.session_id
+                self.sessions[old.session_id] = device_id
+            # Inherit pairing
+            partner_id = old.paired_peer_id
+            old.paired_peer_id = None
+            if partner_id:
+                partner = s._peers.get(partner_id)
+                if partner is not None and partner.paired_peer_id in (
+                    old.peer_id, device_id,
+                ):
+                    partner.paired_peer_id = device_id
+                peer.paired_peer_id = partner_id
+                # Notify the partner that the socket changed
+                if partner is not None:
+                    asyncio.ensure_future(
+                        s._send(partner, Message.error(410, "Peer reconnected")),
+                    )
+            # Discard the old connection quietly (state already moved)
+            s._peers.pop(device_id, None)
+            s.metrics.on_disconnection()
+            # Stop its send-loop without the normal failure handling (the
+            # old peer's id now belongs to the new connection).
+            if old.send_task is not None and not old.send_task.done():
+                old.send_task.cancel()
+            try:
+                if old.writer and not old.writer.is_closing():
+                    old.writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Swap keys: transient peer-N → stable device_id
+        old_peer_id = peer.peer_id
+        s._peers.pop(old_peer_id, None)
+        peer.peer_id = device_id
+        s._peers[device_id] = peer
+        # Fix any session registry entries pointing at the transient id
+        for sid, host_id in list(self.sessions.items()):
+            if host_id == old_peer_id:
+                self.sessions[sid] = device_id
+
     # ── registration ────────────────────────────────────────────────
 
     def drop_stale_paired(self, host_peer: RelayPeer) -> bool:
@@ -59,7 +122,7 @@ class PairingManager:
         )
         # Togli il pairing reciproco PRIMA del pop, poi rimuovi il peer.
         host_peer.paired_peer_id = None
-        s._remove_peer(old_id)
+        s._remove_peer(old_id, peer=old)
         return True
 
     async def handle_register(self, peer: RelayPeer, payload: dict) -> None:
@@ -76,6 +139,7 @@ class PairingManager:
         device_id = payload.get("device_id", "")
         device_name = payload.get("device_name", "")
         if device_id:
+            self._rekey_to_device(peer, device_id)
             peer.device_id = device_id
             peer.device_name = device_name
             self.devices[device_id] = peer
@@ -93,6 +157,17 @@ class PairingManager:
 
         # ── No session_id → auto-generate (legacy) ──
         if not session_id:
+            # Reconnected device: reuse the session inherited from the
+            # takeover instead of creating a fresh one.
+            if peer.session_id:
+                session_id = peer.session_id
+                await self.server._send(
+                    peer,
+                    Message(MessageType.RELAY_REGISTER, {"session_id": session_id}),
+                )
+                logger.info("[%s] Session kept after takeover: %s", peer.peer_id, session_id)
+                await self.server._broadcast_device_list()
+                return
             session_id = generate_session_id()
             self.sessions[session_id] = peer.peer_id
             peer.session_id = session_id
