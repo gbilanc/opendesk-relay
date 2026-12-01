@@ -183,3 +183,91 @@ class TestRelayAuth:
         assert auth.verify_api_token("anything")  # auth disabled returns True
         assert auth.authenticate("any", "user")  # auth disabled returns True
         assert auth.is_ip_allowed("10.0.0.1")[0]  # still checked independently
+
+
+class TestSecureRandomness:
+    def test_session_id_uses_secrets(self, monkeypatch) -> None:
+        """generate_session_id must not use the non-crypto `random` module."""
+        import relay_server.auth as auth_mod
+        import random as random_mod
+        import secrets
+
+        # Patch random.randint to a constant: if it were used, all IDs would
+        # be identical. With secrets they must differ.
+        monkeypatch.setattr(random_mod, "randint", lambda *a: 5)
+        ids = {auth_mod.generate_session_id() for _ in range(50)}
+        assert len(ids) >= 10
+
+        monkeypatch.setattr(secrets, "choice", lambda seq: seq[0])
+        # With secrets patched, all IDs are identical → proves secrets is used
+        assert len({auth_mod.generate_session_id() for _ in range(5)}) == 1
+
+    def test_otp_uses_secrets(self) -> None:
+        import relay_server.auth as auth_mod
+        import secrets
+        import string
+
+        orig = secrets.choice
+        monkeypatch_default = orig
+
+        def fake_choice(seq):
+            return seq[0]
+
+        secrets.choice = fake_choice  # type: ignore[assignment]
+        try:
+            otp = auth_mod.generate_otp()
+        finally:
+            secrets.choice = monkeypatch_default  # type: ignore[assignment]
+        assert otp == "A" * 8
+
+
+class TestRateLimiting:
+    def _auth(self, tmp_path: Path) -> RelayAuth:
+        return RelayAuth(config_path=tmp_path / "creds.json")
+
+    def test_lockout_after_max_failures(self, tmp_path: Path) -> None:
+        auth = self._auth(tmp_path)
+        auth.set_password("admin", "correct")
+        for _ in range(5):
+            assert not auth.authenticate("admin", "wrong")
+        assert auth.is_rate_limited("user:admin")
+        # Even the correct password is rejected during lockout
+        assert not auth.authenticate("admin", "correct")
+
+    def test_lockout_expires(self, tmp_path: Path) -> None:
+        auth = self._auth(tmp_path)
+        auth.set_password("admin", "correct")
+        now = 1000.0
+        for i in range(5):
+            auth.record_failure("user:admin", now=now + i)
+        assert auth.is_rate_limited("user:admin", now=now + 10)
+        # After lockout window
+        assert not auth.is_rate_limited("user:admin", now=now + 1801)
+
+    def test_success_resets_failures(self, tmp_path: Path) -> None:
+        auth = self._auth(tmp_path)
+        auth.set_password("admin", "correct")
+        for _ in range(4):
+            assert not auth.authenticate("admin", "wrong")
+        assert auth.authenticate("admin", "correct")
+        # Failures reset: 4 more attempts must not lock out
+        for _ in range(4):
+            assert not auth.authenticate("admin", "wrong")
+        assert auth.authenticate("admin", "correct")
+
+    def test_session_rate_limited(self, tmp_path: Path) -> None:
+        auth = self._auth(tmp_path)
+        session = auth.create_session("pw")
+        for _ in range(5):
+            assert not auth.verify_session(session.session_id, "bad")
+        assert auth.is_rate_limited(f"session:{session.session_id}")
+        assert not auth.verify_session(session.session_id, "pw")
+
+    def test_failures_window_expiry(self, tmp_path: Path) -> None:
+        auth = self._auth(tmp_path)
+        now = 1000.0
+        for i in range(4):
+            auth.record_failure("1.2.3.4", now=now + i * 10)
+        # Failures older than RATE_WINDOW_SECONDS are discarded
+        auth.record_failure("1.2.3.4", now=now + 10 * 10 + 1)
+        assert not auth.is_rate_limited("1.2.3.4")

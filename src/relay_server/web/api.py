@@ -225,6 +225,80 @@ async def reload_config(
     request: Request,
     _auth: None = Depends(_check_auth),
 ) -> dict[str, Any]:
-    """Reload server configuration from file (not yet implemented)."""
-    # TODO: implement hot-reload
-    return {"status": "ok", "message": "Configuration reload triggered"}
+    """Hot-reload runtime-safe settings from the config file.
+
+    Applies: logging level, IP whitelist/blacklist and relay message-size
+    limits. Socket settings (host/port/TLS) and dashboard settings require
+    a restart — any change to those is reported in ``ignored``.
+    """
+    server = _get_server(request)
+    old = server.config
+    source = old.source_path
+    if not source:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Server was started without a config file; nothing to reload",
+        )
+
+    from relay_server.config import load_config
+
+    try:
+        new_config = load_config(source)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to load config file: {e}",
+        ) from e
+
+    ignored: list[str] = []
+
+    # Runtime-safe: logging level
+    if new_config.logging.level != old.logging.level:
+        import logging
+        level = getattr(logging, new_config.logging.level.upper(), None)
+        if isinstance(level, int):
+            logging.getLogger().setLevel(level)
+            ignored.append("logging: level applied without file/format changes")
+        else:
+            ignored.append(f"logging.level: invalid value {new_config.logging.level!r}")
+
+    # Runtime-safe: IP access rules
+    if (new_config.auth.whitelist_ips != old.auth.whitelist_ips
+            or new_config.auth.blacklist_ips != old.auth.blacklist_ips):
+        server.auth.configure_ip_rules(
+            whitelist=new_config.auth.whitelist_ips,
+            blacklist=new_config.auth.blacklist_ips,
+        )
+
+    # Runtime-safe: relay limits
+    if new_config.relay.max_message_size != old.relay.max_message_size:
+        server._max_message_size = new_config.relay.max_message_size
+    if (new_config.relay.pre_auth_max_message_size
+            != old.relay.pre_auth_max_message_size):
+        server._pre_auth_max_message_size = min(
+            new_config.relay.pre_auth_max_message_size,
+            server._max_message_size,
+        )
+
+    # Structural settings require restart
+    for section, sub in (("server", ["host", "port", "tls_cert", "tls_key",
+                                     "tls_min_version", "tls_ciphers",
+                                     "tls_auto_detect"]),
+                         ("admin", ["enabled", "web_host", "web_port",
+                                     "username", "password_hash", "api_token"]),
+                         ("relay", ["ping_interval", "peer_timeout"])):
+        old_dict = getattr(old, section).__dict__
+        new_dict = getattr(new_config, section).__dict__
+        for key in sub:
+            if old_dict.get(key) != new_dict.get(key):
+                ignored.append(f"{section}.{key} (restart required)")
+
+    new_config.source_path = source
+    server.config = new_config
+    server._apply_ip_rules()
+
+    return {
+        "status": "ok",
+        "reloaded_from": source,
+        "ignored": ignored,
+    }

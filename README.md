@@ -406,3 +406,25 @@ opendesk-relay/
     ├── test_config.py
     └── test_server.py
 ```
+
+## Security recommendations
+
+- **TLS**: configura sempre `server.tls_cert`/`tls_key`. Con
+  `tls_auto_detect: true` i client legacy parlano ancora in chiaro; appena
+  tutti i client supportano TLS impostalo a `false` per chiudere la finestra
+  cleartext (il server rifiuterà le connessioni plaintext).
+- **Brute-force protection**: dopo 5 tentativi falliti in 5 minuti, l'utente
+  o la sessione viene bloccata per 15 minuti (costanti `MAX_FAILED_ATTEMPTS`,
+  `RATE_WINDOW_SECONDS`, `LOCKOUT_SECONDS` in `relay_server/auth.py`).
+  ID sessione e OTP sono generati con RNG crittografico (`secrets`).
+- **IP access control**: usa `auth.whitelist_ips` (es. solo la subnet dei
+  client) e `auth.blacklist_ips` per ridurre la superficie d'attacco.
+- **Dashboard**: in produzione lascia `admin.web_host: 127.0.0.1` ed espone
+  la UI solo tramite reverse proxy autenticato; usa un `api_token` lungo
+  (default: 256 bit).
+- **Limiti messaggi**: `relay.pre_auth_max_message_size` protegge da peer non
+  registrati che dichiarano frame enormi; `relay.max_message_size` limita i
+  peer registrati. Riducili se i client non trasferiscono file di grandi
+  dimensioni.
+- **Hot-reload**: `POST /config/reload` applica a runtime logging level, IP
+  whitelist/blacklist e limiti messaggi; host/port/TLS richiedono riavvio.

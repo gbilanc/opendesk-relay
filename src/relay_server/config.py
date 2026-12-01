@@ -114,6 +114,9 @@ class Config:
     auth: AuthConfig = field(default_factory=AuthConfig)
     relay: RelayConfig = field(default_factory=RelayConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    #: File the configuration was loaded from (empty = defaults only).
+    #: Used by the hot-reload endpoint to re-read the same file.
+    source_path: str = ""
 
     def merge(self, overrides: dict[str, Any]) -> Config:
         """Return a new Config with overrides applied.
@@ -334,6 +337,7 @@ def load_config(path: str | None = None) -> Config:
         logger.info("Loading config from %s", config_file)
         yaml_data = _load_yaml(config_file)
         config = _dict_to_config(yaml_data)
+        config.source_path = str(config_file)
     else:
         logger.info("No config file found, using defaults")
 

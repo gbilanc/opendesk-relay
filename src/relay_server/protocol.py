@@ -127,6 +127,10 @@ class Message:
 
     type: MessageType
     payload: dict[str, Any] = field(default_factory=dict)
+    #: Total wire size (header + body) of the last frame read/written.
+    #: Populated by :meth:`from_reader` so callers can account for bytes
+    #: without re-serialising the message.
+    wire_size: int = 0
 
     # ── serialisation ───────────────────────────────────────────────
 
@@ -256,6 +260,7 @@ class Message:
 
         wire_data = header_data + bytes(body_buf)
         msg = cls.decode(wire_data)
+        msg.wire_size = _HEADER_SIZE + body_len
         type_name = getattr(msg.type, 'name', str(msg.type))
         type_value = msg.type.value if isinstance(msg.type, MessageType) else msg.type
         logger.debug(

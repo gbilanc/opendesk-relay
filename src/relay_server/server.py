@@ -22,12 +22,26 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from relay_server.auth import RelayAuth, generate_session_id, hash_password
+from relay_server.auth import RelayAuth, hash_password
 from relay_server.config import Config
 from relay_server.monitoring.metrics import MetricsCollector
+from relay_server.pairing import PairingManager
 from relay_server.protocol import Message, MessageType
 
 logger = logging.getLogger(__name__)
+
+#: Message types forwarded verbatim to the paired peer (AUTH handshake is
+#: end-to-end between host and client; the relay only acts as a pipe).
+AUTH_FORWARD_TYPES = frozenset({
+    MessageType.AUTH_REQUEST,
+    MessageType.AUTH_RESPONSE,
+    MessageType.AUTH_OK,
+    MessageType.AUTH_FAIL,
+})
+
+#: Maximum frames buffered in a peer's outgoing queue. When full, the peer is
+#: considered unresponsive and disconnected instead of growing memory.
+_SEND_QUEUE_MAXSIZE = 256
 
 # ---------------------------------------------------------------------------
 # Peer state
@@ -54,6 +68,11 @@ class RelayPeer:
     #: Number of complete frames received; used to tell "idle client" apart
     #: from "client that never got its bytes through" (e.g. TLS mismatch).
     messages_received: int = 0
+    #: Outgoing frames awaiting delivery, drained by a dedicated task.
+    #: Decouples the receiving path from slow writers (head-of-line blocking).
+    send_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=_SEND_QUEUE_MAXSIZE))
+    #: Drainer task for ``send_queue``; cancelled on peer removal.
+    send_task: asyncio.Task | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -84,15 +103,11 @@ class RelayServer:
         self._auth = auth or RelayAuth()
 
         # Apply IP access rules from config
-        if self.config.auth.whitelist_ips or self.config.auth.blacklist_ips:
-            self._auth.configure_ip_rules(
-                whitelist=self.config.auth.whitelist_ips,
-                blacklist=self.config.auth.blacklist_ips,
-            )
+        self._apply_ip_rules()
 
         self._peers: dict[str, RelayPeer] = {}
-        self._sessions: dict[str, str] = {}  # session_id → host_peer_id
-        self._devices: dict[str, RelayPeer] = {}  # device_id → peer
+        self._peer_counter = 0  # monotonically increasing, stable peer IDs
+        self.pairing = PairingManager(self)
         self._server: asyncio.AbstractServer | None = None
 
         # Metrics
@@ -121,6 +136,37 @@ class RelayServer:
     def auth(self) -> RelayAuth:
         """Return the authentication manager."""
         return self._auth
+
+    # Compatibility views over PairingManager state. Kept as properties so
+    # tests and external code can still use ``server._sessions`` etc.
+
+    @property
+    def _sessions(self) -> dict[str, str]:
+        """Session registry (session_id → host_peer_id)."""
+        return self.pairing.sessions
+
+    @property
+    def _devices(self) -> dict[str, RelayPeer]:
+        """Device registry (device_id → peer)."""
+        return self.pairing.devices
+
+    def _drop_stale_paired(self, host_peer: RelayPeer) -> bool:
+        """Back-compat delegate: see :meth:`PairingManager.drop_stale_paired`."""
+        return self.pairing.drop_stale_paired(host_peer)
+
+    async def _handle_register(self, peer: RelayPeer, payload: dict) -> None:
+        """Back-compat delegate: see :meth:`PairingManager.handle_register`."""
+        await self.pairing.handle_register(peer, payload)
+
+    def _apply_ip_rules(self) -> None:
+        """Push the current config's IP whitelist/blacklist into auth."""
+        if self.config.auth.whitelist_ips or self.config.auth.blacklist_ips:
+            self._auth.configure_ip_rules(
+                whitelist=self.config.auth.whitelist_ips,
+                blacklist=self.config.auth.blacklist_ips,
+            )
+        else:
+            self._auth.configure_ip_rules(whitelist=[], blacklist=[])
 
     # ── startup / shutdown ──────────────────────────────────────────
 
@@ -355,7 +401,8 @@ class RelayServer:
             if upgraded:
                 self._tls_peers.add(writer)
 
-        peer_id = f"peer-{id(writer):x}"
+        self._peer_counter += 1
+        peer_id = f"peer-{self._peer_counter}"
         peer = RelayPeer(
             peer_id=peer_id,
             writer=writer,
@@ -372,6 +419,10 @@ class RelayServer:
         self.metrics.on_connection(conn_kind)
 
         logger.info("Peer connected: %s from %s (total_peers=%d)", peer_id, addr_str, len(self._peers))
+
+        # Dedicated writer task: keeps receive handling decoupled from a slow
+        # peer's drain() (avoids head-of-line blocking on the shared loop).
+        peer.send_task = asyncio.create_task(self._send_loop(peer))
 
         try:
             logger.debug("[%s] Entering _peer_loop", peer_id)
@@ -421,18 +472,18 @@ class RelayServer:
             msg = await Message.from_reader(peer.reader, max_size=max_size)
             peer.messages_received += 1
             peer.last_activity = time.time()
-            # Handle both MessageType enum and raw int types
-            type_name = getattr(msg.type, 'name', str(msg.type))
-            type_value = msg.type.value if isinstance(msg.type, MessageType) else msg.type
-            payload_preview = {k: (str(v)[:80] if isinstance(v, (bytes, str)) and len(str(v)) > 80 else v)
-                               for k, v in msg.payload.items()}
-            logger.debug("[%s] ← RECV type=0x%02x (%s) payload=%s",
-                         peer.peer_id, type_value, type_name, payload_preview)
-            self.metrics.on_message_received(type_name)
-            try:
-                self.metrics.on_bytes_received(len(msg.encode()))
-            except Exception:
-                logger.debug("[%s] Failed to encode message for metrics", peer.peer_id)
+            self.metrics.on_bytes_received(msg.wire_size)
+            if logger.isEnabledFor(logging.DEBUG):
+                # Handle both MessageType enum and raw int types
+                type_name = getattr(msg.type, 'name', str(msg.type))
+                type_value = msg.type.value if isinstance(msg.type, MessageType) else msg.type
+                payload_preview = {
+                    k: (str(v)[:80] if isinstance(v, (bytes, str)) and len(str(v)) > 80 else v)
+                    for k, v in msg.payload.items()
+                }
+                logger.debug("[%s] ← RECV type=0x%02x (%s) payload=%s",
+                             peer.peer_id, type_value, type_name, payload_preview)
+            self.metrics.on_message_received(getattr(msg.type, 'name', str(msg.type)))
             await self._handle_message(peer, msg)
 
     async def _handle_message(self, peer: RelayPeer, msg: Message) -> None:
@@ -451,7 +502,7 @@ class RelayServer:
                          payload.get("device_id", ""),
                          payload.get("session_id", ""),
                          payload.get("lookup_device", ""))
-            await self._handle_register(peer, payload)
+            await self.pairing.handle_register(peer, payload)
         elif msg_type == MessageType.RELAY_ROUTE:
             inner = payload.get("inner_type", 0)
             try:
@@ -469,55 +520,19 @@ class RelayServer:
             reason = payload.get("reason", "")
             logger.debug("[%s] → DISCONNECT requested: %s", peer.peer_id, reason)
             raise ConnectionError(f"Peer requested disconnect: {reason}")
-        elif msg_type == MessageType.AUTH_REQUEST:
-            # Forward auth messages to paired peer
+        elif msg_type in AUTH_FORWARD_TYPES:
+            # Forward auth handshake messages verbatim to the paired peer.
             target_id = peer.paired_peer_id
-            logger.debug("[%s] → AUTH_REQUEST forwarding to paired=%s", peer.peer_id, target_id)
+            logger.debug("[%s] → %s forwarding to paired=%s", peer.peer_id, type_name, target_id)
             if target_id:
                 target = self._peers.get(target_id)
                 if target:
                     await self._send(target, msg)
                     self.metrics.on_message_forwarded(type_name)
                 else:
-                    logger.warning("[%s] AUTH_REQUEST: paired peer %s not found", peer.peer_id, target_id)
+                    logger.warning("[%s] %s: paired peer %s not found", peer.peer_id, type_name, target_id)
             else:
-                logger.warning("[%s] AUTH_REQUEST: not paired, cannot forward", peer.peer_id)
-        elif msg_type == MessageType.AUTH_RESPONSE:
-            target_id = peer.paired_peer_id
-            logger.debug("[%s] → AUTH_RESPONSE forwarding to paired=%s", peer.peer_id, target_id)
-            if target_id:
-                target = self._peers.get(target_id)
-                if target:
-                    await self._send(target, msg)
-                    self.metrics.on_message_forwarded(type_name)
-                else:
-                    logger.warning("[%s] AUTH_RESPONSE: paired peer %s not found", peer.peer_id, target_id)
-            else:
-                logger.warning("[%s] AUTH_RESPONSE: not paired, cannot forward", peer.peer_id)
-        elif msg_type == MessageType.AUTH_OK:
-            target_id = peer.paired_peer_id
-            logger.debug("[%s] → AUTH_OK forwarding to paired=%s", peer.peer_id, target_id)
-            if target_id:
-                target = self._peers.get(target_id)
-                if target:
-                    await self._send(target, msg)
-                    self.metrics.on_message_forwarded(type_name)
-                else:
-                    logger.warning("[%s] AUTH_OK: paired peer %s not found", peer.peer_id, target_id)
-            else:
-                logger.warning("[%s] AUTH_OK: not paired, cannot forward", peer.peer_id)
-        elif msg_type == MessageType.AUTH_FAIL:
-            target_id = peer.paired_peer_id
-            logger.debug("[%s] → AUTH_FAIL forwarding to paired=%s", peer.peer_id, target_id)
-            if target_id:
-                target = self._peers.get(target_id)
-                if target:
-                    await self._send(target, msg)
-                    self.metrics.on_message_forwarded(type_name)
-                else:
-                    logger.warning("[%s] AUTH_FAIL: paired peer %s not found", peer.peer_id, target_id)
-            else:
-                logger.warning("[%s] AUTH_FAIL: not paired, cannot forward", peer.peer_id)
+                logger.warning("[%s] %s: not paired, cannot forward", peer.peer_id, type_name)
         else:
             # Forward to paired peer if any
             if peer.paired_peer_id:
@@ -540,219 +555,6 @@ class RelayServer:
                 )
 
     # ── message routing ─────────────────────────────────────────────
-
-    def _drop_stale_paired(self, host_peer: RelayPeer) -> bool:
-        """Se il peer accoppiato a ``host_peer`` è stale, rimuoviamolo.
-
-        Restituisce True se il pairing è stato liberato (il join può
-        procedere), False se il vecchio peer è ancora vivo (409 legittimo).
-        """
-        old_id = host_peer.paired_peer_id
-        if old_id is None:
-            return True
-        old = self._peers.get(old_id)
-        timeout = self.config.relay.peer_timeout
-        if old is not None and time.time() - old.last_activity <= timeout:
-            return False
-        logger.warning(
-            "[%s] Dropping stale paired peer %s (session %s): non attivo da "
-            "oltre %ds — rimozione forzata per liberare l'host",
-            host_peer.peer_id, old_id, host_peer.session_id, timeout,
-        )
-        # Togli il pairing reciproco PRIMA del pop, poi rimuovi il peer.
-        host_peer.paired_peer_id = None
-        self._remove_peer(old_id)
-        return True
-
-    async def _handle_register(self, peer: RelayPeer, payload: dict) -> None:
-        """Handle peer registration.
-
-        Flow:
-        1. Device ID present, no session ID → device lookup
-        2. Session ID present → join or create session
-        3. Neither → auto-generate new session (legacy)
-        """
-        # Registration received: lift the stricter pre-registration frame cap.
-        peer.registered = True
-
-        device_id = payload.get("device_id", "")
-        device_name = payload.get("device_name", "")
-        if device_id:
-            peer.device_id = device_id
-            peer.device_name = device_name
-            self._devices[device_id] = peer
-            self.metrics.on_device_registered()
-            logger.info("[%s] Device registered: %s (%s)", peer.peer_id, device_id, device_name)
-            logger.debug("[%s] Devices now: %s", peer.peer_id, list(self._devices.keys()))
-
-        session_id = payload.get("session_id", "")
-
-        # ── Device lookup ──
-        lookup_device = payload.get("lookup_device", "")
-        if lookup_device and not session_id:
-            logger.debug("[%s] Lookup: searching for device/session '%s' (devices=%s, sessions=%s)",
-                         peer.peer_id, lookup_device, list(self._devices.keys()), list(self._sessions.keys()))
-            target = self._devices.get(lookup_device)
-            if target is None:
-                host_id = self._sessions.get(lookup_device)
-                logger.debug("[%s] Lookup: not a device, checking sessions → host_id=%s",
-                             peer.peer_id, host_id)
-                if host_id is not None:
-                    target = self._peers.get(host_id)
-                    logger.debug("[%s] Lookup: target peer from session=%s",
-                                 peer.peer_id, target.peer_id if target else None)
-
-            if target is not None and target.session_id \
-               and target.writer and not target.writer.is_closing():
-                session_id = target.session_id
-                host_id = self._sessions.get(session_id)
-                logger.debug("[%s] Lookup: target found, session_id=%s, host_id=%s",
-                             peer.peer_id, session_id, host_id)
-                if host_id and host_id != peer.peer_id:
-                    host_peer = self._peers.get(host_id)
-                    if host_peer:
-                        # Prevent overwriting an existing active pairing.
-                        # Self-healing: se il peer accoppiato è stale
-                        # (chiusura brutta, half-open) rimuoviamolo e
-                        # procediamo, invece di rifiutare il nuovo join.
-                        if host_peer.paired_peer_id is not None:
-                            if self._drop_stale_paired(host_peer):
-                                logger.info(
-                                    "[%s] Lookup: stale pairing with %s dropped, proceeding",
-                                    peer.peer_id, host_peer.paired_peer_id,
-                                )
-                            else:
-                                logger.warning(
-                                    "[%s] Lookup: host %s already paired with %s, refusing",
-                                    peer.peer_id, host_id, host_peer.paired_peer_id,
-                                )
-                                await self._send(
-                                    peer,
-                                    Message.error(409, "Device already paired with another peer"),
-                                )
-                                return
-                        logger.debug("[%s] Lookup: pairing %s ↔ %s",
-                                     peer.peer_id, host_id, peer.peer_id)
-                        peer.session_id = session_id
-                        peer.paired_peer_id = host_id
-                        host_peer.paired_peer_id = peer.peer_id
-                        await self._send(
-                            peer,
-                            Message(MessageType.RELAY_REGISTER,
-                                    {"session_id": session_id, "paired": True,
-                                     "mode": "client", "device_name": target.device_name}),
-                        )
-                        await self._send(
-                            host_peer,
-                            Message(MessageType.RELAY_PEER_LIST, {"peers": [peer.peer_id]}),
-                        )
-                        logger.info(
-                            "[%s] Peers paired via lookup %s: %s ↔ %s",
-                            peer.peer_id, lookup_device, host_id, peer.peer_id,
-                        )
-                        return
-                    else:
-                        logger.warning("[%s] Lookup: host_peer from session is None (bug?)", peer.peer_id)
-                else:
-                    logger.warning("[%s] Lookup: host_id=%s is self or not found", peer.peer_id, host_id)
-            else:
-                reason = "target is None" if target is None else "target writer is closing"
-                logger.debug("[%s] Lookup: target not usable: %s", peer.peer_id, reason)
-
-            await self._send(
-                peer,
-                Message(MessageType.ERROR, {
-                    "code": 404,
-                    "message": f"Device/session {lookup_device} offline or not found",
-                }),
-            )
-            logger.info("[%s] Lookup failed: %s", peer.peer_id, lookup_device)
-            self.metrics.on_error(404)
-            return
-
-        # ── No session_id → auto-generate (legacy) ──
-        if not session_id:
-            session_id = generate_session_id()
-            self._sessions[session_id] = peer.peer_id
-            peer.session_id = session_id
-            self.metrics.on_session_created()
-            await self._send(
-                peer,
-                Message(MessageType.RELAY_REGISTER, {"session_id": session_id}),
-            )
-            logger.info("[%s] Session created (legacy): %s", peer.peer_id, session_id)
-            await self._broadcast_device_list()
-            return
-
-        # ── Session exists → join as client ──
-        host_id = self._sessions.get(session_id)
-        if host_id is not None:
-            logger.debug("[%s] Join: session '%s' exists, host=%s", peer.peer_id, session_id, host_id)
-            host_peer = self._peers.get(host_id)
-            if host_peer is None:
-                logger.debug("[%s] Join: host peer gone, taking over session", peer.peer_id)
-                del self._sessions[session_id]
-                self.metrics.on_session_closed()
-                peer.session_id = session_id
-                self._sessions[session_id] = peer.peer_id
-                self.metrics.on_session_created()
-                await self._send(
-                    peer,
-                    Message(MessageType.RELAY_REGISTER,
-                            {"session_id": session_id, "mode": "host"}),
-                )
-                logger.info("[%s] Session taken over: %s", peer.peer_id, session_id)
-                return
-
-            # Prevent overwriting an existing active pairing.
-            # Self-healing: drop del pairing stale (vedi _drop_stale_paired).
-            if host_peer.paired_peer_id is not None:
-                if self._drop_stale_paired(host_peer):
-                    logger.info(
-                        "[%s] Join: stale pairing with %s dropped, proceeding",
-                        peer.peer_id, host_peer.paired_peer_id,
-                    )
-                else:
-                    logger.warning(
-                        "[%s] Join: host %s already paired with %s, refusing",
-                        peer.peer_id, host_id, host_peer.paired_peer_id,
-                    )
-                    await self._send(
-                        peer,
-                        Message.error(409, "Device already paired with another peer"),
-                    )
-                    return
-
-            peer.session_id = session_id
-            peer.paired_peer_id = host_id
-            host_peer.paired_peer_id = peer.peer_id
-            logger.debug("[%s] Join: paired with %s", peer.peer_id, host_id)
-
-            await self._send(
-                peer,
-                Message(MessageType.RELAY_REGISTER,
-                        {"session_id": session_id, "paired": True, "mode": "client"}),
-            )
-            await self._send(
-                host_peer,
-                Message(MessageType.RELAY_PEER_LIST, {"peers": [peer.peer_id]}),
-            )
-            logger.info("[%s] Peers paired in session %s: %s ↔ %s",
-                        peer.peer_id, session_id, host_id, peer.peer_id)
-            return
-
-        # ── New session → register as host ──
-        logger.debug("[%s] Create new session: %s", peer.peer_id, session_id)
-        self._sessions[session_id] = peer.peer_id
-        peer.session_id = session_id
-        self.metrics.on_session_created()
-        await self._send(
-            peer,
-            Message(MessageType.RELAY_REGISTER, {"session_id": session_id, "mode": "host"}),
-        )
-        logger.info("[%s] Session registered: %s", peer.peer_id, session_id)
-        await self._broadcast_device_list()
-        self._debug_state(f"after new session {peer.peer_id} as host")
 
     async def _broadcast_device_list(self) -> None:
         """Send the current list of connected devices to all peers."""
@@ -806,30 +608,58 @@ class RelayServer:
     # ── utilities ───────────────────────────────────────────────────
 
     async def _send(self, peer: RelayPeer, msg: Message) -> None:
-        """Send a message to a peer."""
-        type_name = getattr(msg.type, 'name', str(msg.type))
-        type_value = msg.type.value if isinstance(msg.type, MessageType) else msg.type
+        """Enqueue a message for delivery to ``peer``.
+
+        Actual socket I/O happens in :meth:`_send_loop`; a full queue means
+        the peer is not consuming fast enough and is disconnected.
+        """
+        if peer.send_task is None or peer.send_task.done():
+            peer.send_task = asyncio.create_task(self._send_loop(peer))
         try:
-            data = msg.encode()
-            peer.writer.write(data)
-            await peer.writer.drain()
-            self.metrics.on_bytes_sent(len(data))
-            logger.debug("[→→→→ %s] SEND type=0x%02x (%s) peer_closing=%s len=%d",
-                         peer.peer_id, type_value, type_name,
-                         peer.writer.is_closing(), len(data))
-        except ConnectionError as e:
-            logger.warning("[%s] ❌ Send failed (connection closed): type=0x%02x (%s) err=%s",
-                           peer.peer_id, type_value, type_name, e)
-            # Scollare ENTRAMBI i peer prima del pop: se eliminassimo
-            # solo il destinatario, il controllore resterebbe "paired"
-            # verso un peer fantasma e i nuovi join prenderebbero 409.
+            peer.send_queue.put_nowait(msg)
+            type_name = getattr(msg.type, 'name', str(msg.type))
+            logger.debug("[%s] queued type=%s (depth=%d)",
+                         peer.peer_id, type_name, peer.send_queue.qsize())
+        except asyncio.QueueFull:
+            logger.warning(
+                "[%s] ❌ Send queue full (%d frames) — peer too slow, disconnecting",
+                peer.peer_id, peer.send_queue.maxsize,
+            )
             self._force_unpair(peer)
             self._remove_peer(peer.peer_id)
-        except Exception as e:
-            logger.exception("[%s] ❌ Send failed: type=0x%02x (%s) err=%s",
-                             peer.peer_id, type_value, type_name, e)
-            self._force_unpair(peer)
-            self._remove_peer(peer.peer_id)
+
+    async def _send_loop(self, peer: RelayPeer) -> None:
+        """Drain ``peer.send_queue`` to the socket, one frame at a time."""
+        queue = peer.send_queue
+        while True:
+            msg = await queue.get()
+            if msg is None:
+                break
+            type_name = getattr(msg.type, 'name', str(msg.type))
+            type_value = msg.type.value if isinstance(msg.type, MessageType) else msg.type
+            try:
+                data = msg.encode()
+                peer.writer.write(data)
+                await peer.writer.drain()
+                self.metrics.on_bytes_sent(len(data))
+                logger.debug("[→→→→ %s] SEND type=0x%02x (%s) peer_closing=%s len=%d",
+                             peer.peer_id, type_value, type_name,
+                             peer.writer.is_closing(), len(data))
+            except ConnectionError as e:
+                logger.warning("[%s] ❌ Send failed (connection closed): type=0x%02x (%s) err=%s",
+                               peer.peer_id, type_value, type_name, e)
+                # Scollare ENTRAMBI i peer prima del pop: se eliminassimo
+                # solo il destinatario, il controllore resterebbe "paired"
+                # verso un peer fantasma e i nuovi join prenderebbero 409.
+                self._force_unpair(peer)
+                self._remove_peer(peer.peer_id)
+                break
+            except Exception as e:
+                logger.exception("[%s] ❌ Send failed: type=0x%02x (%s) err=%s",
+                                 peer.peer_id, type_value, type_name, e)
+                self._force_unpair(peer)
+                self._remove_peer(peer.peer_id)
+                break
 
     def _force_unpair(self, peer: RelayPeer) -> None:
         """Scolla ``peer`` e il suo controllore (reciproco, se coerente).
@@ -858,6 +688,12 @@ class RelayServer:
             "[%s] REMOVE peer: device=%s session=%s paired=%s was_auth=%s",
             peer_id, peer.device_id, peer.session_id, peer.paired_peer_id, peer.authenticated,
         )
+
+        # Stop the send-loop task (signals it, then cancels as a fallback).
+        if peer.send_task is not None and not peer.send_task.done():
+            with contextlib.suppress(asyncio.QueueFull):
+                peer.send_queue.put_nowait(None)
+            peer.send_task.cancel()
 
         # Close writer if still open
         try:

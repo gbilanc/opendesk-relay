@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import random
 import secrets
 import string
 import time
@@ -38,6 +37,13 @@ _SESSION_ID_BLOCK_SIZE = 3
 _OTP_LENGTH = 8
 _OTP_VALIDITY_SECONDS = 300  # 5 minutes
 _TOKEN_BYTES = 32  # 256-bit API tokens
+
+# Brute-force protection: after MAX_FAILED_ATTEMPTS failures within
+# RATE_WINDOW_SECONDS, the key (IP or username) is locked out for
+# LOCKOUT_SECONDS.
+MAX_FAILED_ATTEMPTS = 5
+RATE_WINDOW_SECONDS = 300.0  # 5 minutes sliding window
+LOCKOUT_SECONDS = 900.0  # 15 minutes
 
 # ---------------------------------------------------------------------------
 # Password hasher (Argon2id)
@@ -76,8 +82,12 @@ def needs_rehash(hash_str: str) -> bool:
 
 
 def generate_session_id() -> str:
-    """Generate a human-friendly session ID like "123 456 789"."""
-    digits = [str(random.randint(0, 9)) for _ in range(_SESSION_ID_LENGTH)]
+    """Generate a human-friendly session ID like "123 456 789".
+
+    Uses a cryptographically secure RNG: the session ID is effectively a
+    bearer credential (whoever knows it can connect to the host).
+    """
+    digits = [secrets.choice(string.digits) for _ in range(_SESSION_ID_LENGTH)]
     blocks = [
         "".join(digits[i : i + _SESSION_ID_BLOCK_SIZE])
         for i in range(0, _SESSION_ID_LENGTH, _SESSION_ID_BLOCK_SIZE)
@@ -86,9 +96,12 @@ def generate_session_id() -> str:
 
 
 def generate_otp() -> str:
-    """Generate an 8-character alphanumeric one-time password."""
+    """Generate an 8-character alphanumeric one-time password.
+
+    Uses a cryptographically secure RNG (``secrets``).
+    """
     alphabet = string.ascii_uppercase + string.digits
-    return "".join(random.choices(alphabet, k=_OTP_LENGTH))
+    return "".join(secrets.choice(alphabet) for _ in range(_OTP_LENGTH))
 
 
 def generate_api_token() -> str:
@@ -146,6 +159,10 @@ class RelayAuth:
         self._credentials: dict[str, StoredCredential] = {}
         self._pending_sessions: dict[str, PendingSession] = {}
         self._api_tokens: set[str] = set()
+
+        # Brute-force protection: key (e.g. IP or "ip:user") → failure records.
+        self._failures: dict[str, list[float]] = {}
+        self._locked_until: dict[str, float] = {}
 
         # IP access control
         self._whitelist: list[str] = []
@@ -209,6 +226,64 @@ class RelayAuth:
 
         return True, "allowed"
 
+    # ── Brute-force protection ──────────────────────────────────────
+
+    def is_rate_limited(self, key: str, now: float | None = None) -> bool:
+        """Check whether ``key`` is currently locked out."""
+        now = time.time() if now is None else now
+        until = self._locked_until.get(key)
+        if until is None:
+            return False
+        if now >= until:
+            del self._locked_until[key]
+            self._failures.pop(key, None)
+            return False
+        return True
+
+    def record_failure(self, key: str, now: float | None = None) -> None:
+        """Record a failed authentication attempt for ``key``.
+
+        Locks the key out after :data:`MAX_FAILED_ATTEMPTS` failures within
+        :data:`RATE_WINDOW_SECONDS`.
+        """
+        now = time.time() if now is None else now
+        if self.is_rate_limited(key, now):
+            return
+        cutoff = now - RATE_WINDOW_SECONDS
+        attempts = [t for t in self._failures.get(key, []) if t > cutoff]
+        attempts.append(now)
+        self._failures[key] = attempts
+        if len(attempts) >= MAX_FAILED_ATTEMPTS:
+            self._locked_until[key] = now + LOCKOUT_SECONDS
+            self._failures.pop(key, None)
+            logger.warning(
+                "Rate limit: '%s' locked out for %ds after %d failed attempts",
+                key, int(LOCKOUT_SECONDS), len(attempts),
+            )
+
+    def record_success(self, key: str) -> None:
+        """Clear failure history for ``key`` after a successful auth."""
+        self._failures.pop(key, None)
+        self._locked_until.pop(key, None)
+
+    def cleanup_expired(self) -> int:
+        """Remove all expired one-time sessions."""
+        now = time.time()
+        expired = [sid for sid, s in self._pending_sessions.items()
+                   if s.is_one_time and now > s.expires_at]
+        for sid in expired:
+            del self._pending_sessions[sid]
+        if expired:
+            logger.info("Cleaned up %d expired sessions", len(expired))
+        # Also prune stale rate-limit state
+        self._failures = {
+            k: v for k, v in self._failures.items()
+            if v and v[-1] > now - RATE_WINDOW_SECONDS
+        }
+        for k in [k for k, until in self._locked_until.items() if now >= until]:
+            del self._locked_until[k]
+        return len(expired)
+
     # ── Credential management ───────────────────────────────────────
 
     def set_password(self, username: str, password: str) -> None:
@@ -233,14 +308,20 @@ class RelayAuth:
         if not self._auth_enabled:
             return True
 
+        if self.is_rate_limited(f"user:{username}"):
+            logger.warning("User '%s' is rate-limited", username)
+            return False
+
         cred = self._credentials.get(username)
         if cred is None:
             return False
 
         if not verify_password(password, cred.password_hash):
+            self.record_failure(f"user:{username}")
             return False
 
         cred.last_used_at = time.time()
+        self.record_success(f"user:{username}")
 
         if needs_rehash(cred.password_hash):
             cred.password_hash = hash_password(password)
@@ -332,8 +413,15 @@ class RelayAuth:
             logger.warning("Session %s expired", session_id)
             return False
 
-        if not verify_password(password, session.password_hash):
+        if self.is_rate_limited(f"session:{session_id}"):
+            logger.warning("Session %s is rate-limited", session_id)
             return False
+
+        if not verify_password(password, session.password_hash):
+            self.record_failure(f"session:{session_id}")
+            return False
+
+        self.record_success(f"session:{session_id}")
 
         if session.is_one_time:
             self._pending_sessions.pop(session_id, None)
@@ -344,19 +432,6 @@ class RelayAuth:
     def remove_session(self, session_id: str) -> None:
         """Remove a pending session."""
         self._pending_sessions.pop(session_id, None)
-
-    def cleanup_expired(self) -> int:
-        """Remove all expired one-time sessions."""
-        now = time.time()
-        expired = [
-            sid for sid, s in self._pending_sessions.items()
-            if s.is_one_time and now > s.expires_at
-        ]
-        for sid in expired:
-            del self._pending_sessions[sid]
-        if expired:
-            logger.info("Cleaned up %d expired sessions", len(expired))
-        return len(expired)
 
     # ── Persistence ─────────────────────────────────────────────────
 
