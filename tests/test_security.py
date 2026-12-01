@@ -211,7 +211,7 @@ class TestStableDeviceId:
 
             assert "dev-abc" in server._peers
             assert server._peers["dev-abc"].peer_id == "dev-abc"
-            assert server._sessions[session_id] == "dev-abc"
+            assert server._sessions[session_id].host_peer_id == "dev-abc"
             assert server._peers["dev-abc"] is server._peers["dev-abc"]
             # Old socket closed by takeover (server side → EOF on reader)
             await asyncio.sleep(0.2)

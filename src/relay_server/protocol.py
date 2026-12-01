@@ -314,12 +314,29 @@ class Message:
         return cls(MessageType.RELAY_REGISTER, payload)
 
     @classmethod
-    def relay_route(cls, inner_type: int, inner_payload: dict) -> Message:
-        """Route a message through the relay to the paired peer."""
-        return cls(
-            MessageType.RELAY_ROUTE,
-            {"inner_type": inner_type, "inner_payload": inner_payload},
-        )
+    def relay_route(
+        cls,
+        inner_type: int,
+        inner_payload: dict,
+        to: str = "",
+    ) -> Message:
+        """Route a message through the relay to a paired peer.
+
+        Parameters
+        ----------
+        to
+            Optional destination peer id. Required when the sender is a host
+            with more than one guest (multi-viewer session), so the relay can
+            deliver the frame to the right viewer. Omitted by legacy clients:
+            the relay then uses the single paired peer.
+        """
+        payload: dict[str, Any] = {
+            "inner_type": inner_type,
+            "inner_payload": inner_payload,
+        }
+        if to:
+            payload["to"] = to
+        return cls(MessageType.RELAY_ROUTE, payload)
 
     @classmethod
     def relay_device_list(cls, devices: list[dict]) -> Message:

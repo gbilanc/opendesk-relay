@@ -235,6 +235,8 @@ relay:
   peer_timeout: 120
   max_message_size: 104857600        # hard cap per message body (100 MB)
   pre_auth_max_message_size: 1048576 # stricter cap until RELAY_REGISTER (1 MB)
+  max_guests_per_session: 1          # >1 = multi-viewer session
+  broadcast_when_ambiguous: false    # require 'to' when a host has >1 guest
 
 logging:
   level: "INFO"
@@ -249,6 +251,15 @@ logging:
 > `pre_auth_max_message_size` is best-effort DoS hardening: `RELAY_REGISTER`
 > carries no credentials, so it is not a security boundary. Combine it with
 > `MemoryMax=` / `TasksMax=` in the systemd unit.
+>
+> `max_guests_per_session` enables **multi-viewer sessions**: a device-host
+> can serve several guests at once. With more than one guest the host must
+> address each frame with `to` (the target peer id, taken from
+> `RELAY_PEER_LIST`) in `RELAY_ROUTE` / forwarded messages; frames without a
+> target are refused with `ERROR 400` so per-guest encrypted streams never
+> leak to the wrong viewer. Set `broadcast_when_ambiguous: true` only if all
+> viewers are meant to receive the same plaintext frames. The default `1`
+> preserves the historical one-host/one-guest behaviour.
 
 ### TLS certificate reload
 
@@ -294,6 +305,8 @@ systemctl reload opendesk-relay || systemctl restart opendesk-relay
 | `RELAY_PEER_TIMEOUT` | `120` | Peer timeout (seconds) |
 | `RELAY_MAX_MSG_SIZE` | `104857600` | Max message body size (bytes) |
 | `RELAY_PRE_AUTH_MAX_MSG_SIZE` | `1048576` | Pre-registration message cap |
+| `RELAY_MAX_GUESTS_PER_SESSION` | `1` | Guests a session can serve (multi-viewer) |
+| `RELAY_BROADCAST_WHEN_AMBIGUOUS` | `false` | Broadcast host frames without `to` to all guests |
 | `RELAY_TLS_CERT` | — | TLS certificate path |
 | `RELAY_TLS_KEY` | — | TLS private key path |
 | `RELAY_TLS_MIN_VERSION` | `TLSv1_2` | Minimum TLS version |

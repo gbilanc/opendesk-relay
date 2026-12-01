@@ -163,7 +163,7 @@ function updatePeers(peers) {
             <td><code>${escapeHtml(p.peer_id)}</code></td>
             <td>${escapeHtml(p.device_name || '—')}</td>
             <td><code>${escapeHtml(p.session_id || '—')}</code></td>
-            <td>${p.paired_with ? `<code>${escapeHtml(p.paired_with)}</code>` : '—'}</td>
+            <td>${p.paired_with ? `<code>${escapeHtml(p.paired_with_list?.join(', ') || p.paired_with)}</code>` : '—'}</td>
             <td>${escapeHtml(p.address)}</td>
             <td>${fmtDuration(p.connected_seconds)}</td>
             <td>
@@ -190,22 +190,28 @@ function updatePeers(peers) {
 
 function updateSessions(sessions) {
     if (!sessions || sessions.length === 0) {
-        dom.sessionsBody.innerHTML = '<tr><td colspan="4" class="empty">No active sessions</td></tr>';
+        dom.sessionsBody.innerHTML = '<tr><td colspan="5" class="empty">No active sessions</td></tr>';
         return;
     }
 
-    dom.sessionsBody.innerHTML = sessions.map((s) => `
+    dom.sessionsBody.innerHTML = sessions.map((s) => {
+        const guests = s.guests || [];
+        const guestCell = guests.length
+            ? guests.map((g) => `<code>${escapeHtml(g.device_name || g.peer_id)}</code>`).join(', ')
+            : '—';
+        return `
         <tr>
             <td><code>${escapeHtml(s.session_id)}</code></td>
             <td><code>${escapeHtml(s.host_peer_id)}</code></td>
             <td>${escapeHtml(s.host_device_name || '—')}</td>
+            <td>${guestCell} ${guests.length > 1 ? `(${guests.length})` : ''}</td>
             <td>
                 <span class="status-badge ${s.host_online ? 'online' : 'offline'}">
                     ${s.host_online ? 'Online' : 'Offline'}
                 </span>
             </td>
-        </tr>
-    `).join('');
+        </tr>`;
+    }).join('');
 }
 
 function updateDevices(devices) {
@@ -218,7 +224,7 @@ function updateDevices(devices) {
         <tr>
             <td><code>${escapeHtml(d.device_id)}</code></td>
             <td>${escapeHtml(d.device_name)}</td>
-            <td><code>${escapeHtml(d.session_id || '—')}</code></td>
+            <td><code>${escapeHtml((d.session_ids || [d.session_id]).filter(Boolean).join(', ') || '—')}</code></td>
             <td>
                 <span class="status-badge ${d.online ? 'online' : 'offline'}">
                     ${d.online ? 'Online' : 'Offline'}

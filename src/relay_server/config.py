@@ -92,6 +92,15 @@ class RelayConfig:
     #: Best-effort DoS hardening only: registration carries no credentials,
     #: so this is not a security boundary. Pair it with MemoryMax/TasksMax.
     pre_auth_max_message_size: int = 1024 * 1024  # 1 MB
+    #: How many guests a single session may serve concurrently. ``1`` keeps
+    #: the historical one-host/one-guest model; higher values enable
+    #: multi-viewer sessions (the host must then address frames with ``to``).
+    max_guests_per_session: int = 1
+    #: When a host has more than one guest and omits the ``to`` field, send
+    #: the frame to every guest instead of rejecting it as ambiguous.
+    #: Default ``False``: ambiguous traffic is refused with ``ERROR 400`` so
+    #: per-guest encrypted streams cannot leak to the wrong viewer.
+    broadcast_when_ambiguous: bool = False
 
 
 @dataclass
@@ -150,7 +159,9 @@ class Config:
             "relay": {"ping_interval": self.relay.ping_interval,
                        "peer_timeout": self.relay.peer_timeout,
                        "max_message_size": self.relay.max_message_size,
-                       "pre_auth_max_message_size": self.relay.pre_auth_max_message_size},
+                       "pre_auth_max_message_size": self.relay.pre_auth_max_message_size,
+                       "max_guests_per_session": self.relay.max_guests_per_session,
+                       "broadcast_when_ambiguous": self.relay.broadcast_when_ambiguous},
             "logging": {"level": self.logging.level, "file": self.logging.file,
                          "format": self.logging.format, "max_size": self.logging.max_size,
                          "backup_count": self.logging.backup_count},
@@ -308,6 +319,14 @@ def _load_env() -> dict[str, Any]:
         config.setdefault("relay", {})["pre_auth_max_message_size"] = int(
             env["RELAY_PRE_AUTH_MAX_MSG_SIZE"]
         )
+    if "RELAY_MAX_GUESTS_PER_SESSION" in env:
+        config.setdefault("relay", {})["max_guests_per_session"] = int(
+            env["RELAY_MAX_GUESTS_PER_SESSION"]
+        )
+    if "RELAY_BROADCAST_WHEN_AMBIGUOUS" in env:
+        config.setdefault("relay", {})["broadcast_when_ambiguous"] = (
+            env["RELAY_BROADCAST_WHEN_AMBIGUOUS"].lower() in ("1", "true", "yes")
+        )
 
     # Logging
     if "RELAY_LOG_LEVEL" in env:
@@ -403,6 +422,12 @@ def _dict_to_config(data: dict[str, Any]) -> Config:
             max_message_size=int(relay_data.get("max_message_size", 100 * 1024 * 1024)),
             pre_auth_max_message_size=int(
                 relay_data.get("pre_auth_max_message_size", 1024 * 1024)
+            ),
+            max_guests_per_session=max(
+                1, int(relay_data.get("max_guests_per_session", 1))
+            ),
+            broadcast_when_ambiguous=bool(
+                relay_data.get("broadcast_when_ambiguous", False)
             ),
         ),
         logging=LoggingConfig(

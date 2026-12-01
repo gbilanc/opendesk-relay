@@ -268,9 +268,15 @@ Il relay server estrae `inner_type` e `inner_payload` e crea un nuovo oggetto `M
 3. Il relay server:
    - Cerca il session ID nella tabella delle sessioni
    - Verifica che l'host sia ancora connesso
-   - **Abbina (pair)** i due peer: imposta `paired_peer_id` su entrambi
+   - **Abbina (pair)** guest e host; con `relay.max_guests_per_session > 1`
+     la stessa sessione accetta più guest contemporaneamente (multi-viewer)
    - Invia conferma al guest con `paired: True`
-   - Invia una `RELAY_PEER_LIST` all'host con l'ID del guest
+   - Invia una `RELAY_PEER_LIST` all'host con **tutti** i guest della sessione
+     (campo `guests`, oltre alla lista `peers`)
+
+Se la sessione ha già raggiunto il numero massimo di guest, il relay
+risponde con `ERROR 409`; con il default `max_guests_per_session: 1` il
+comportamento resta quello storico (un solo guest per host).
 
 ### 5.4 Fase 3: Scambio messaggi
 
@@ -278,6 +284,21 @@ Una volta abbinati:
 - Ogni messaggio inviato da un peer non riconosciuto come comando relay viene automaticamente **forwardato al peer abbinato**
 - Per messaggi specifici, si usa `RELAY_ROUTE` per incapsulare il messaggio originale con il suo tipo e payload
 - Il relay funge da **proxy trasparente**: non modifica il contenuto dei messaggi
+
+**Routing con più guest.** La direzione guest → host è sempre univoca. La
+direzione host → guest, quando l'host ha più di un guest, richiede il campo
+`to` (peer id del destinatario, preso da `RELAY_PEER_LIST`) nel payload di
+`RELAY_ROUTE` o del messaggio forwardato:
+
+```python
+Message.relay_route(inner_type=0x10, inner_payload={...}, to="peer-7")
+```
+
+Senza `to` il relay consegna solo se il guest è uno; con più guest rifiuta
+con `ERROR 400` (nessun leak di stream cifrati per-guest al viewer
+sbagliato), a meno che `relay.broadcast_when_ambiguous` sia `true`.
+Il campo `to` è metadato solo-relay: viene rimosso dall'`inner_payload`
+prima della consegna.
 
 ### 5.5 Fase 4: Disconnessione
 
@@ -287,9 +308,12 @@ Una volta abbinati:
    caso di link half-open —vedi §5.6—; questo scolla subito il partner)
 2. Il relay server:
    - Rimuove il peer dalla tabella `_peers`
-   - Invia un `ERROR` con codice `410 (Peer disconnected)` al peer ancora connesso
-   - Resetta il `paired_peer_id` del peer superstite
-   - Se il peer disconnesso era l'host, elimina anche la sessione
+   - Invia un `ERROR` con codice `410 (Peer disconnected)` ai peer rimasti
+     connessi (host incluso quando un guest se ne va)
+   - Resetta il pairing del peer superstite **solo** per la sessione
+     coinvolta: gli altri guest restano abbinati
+   - Se il peer disconnesso era l'host, elimina **tutte** le sue sessioni e
+     invia `410 (Host disconnected)` a ogni guest
 3. Il peer superstite può attendere una riconnessione o terminare
 
 **Self-healing dei pairing stale:** se la chiusura non è mai arrivata
@@ -366,28 +390,43 @@ class RelayPeer:
     paired_peer_id: str | None = None # ID del peer abbinato
 ```
 
-Ogni peer connesso riceve un `peer_id` generato automaticamente come `"peer-" + hex(id(writer))`.
+Ogni peer connesso riceve un `peer_id` generato automaticamente; i peer che
+si registrano con `device_id` vengono rinominati con l'id stabile del device.
 
 ### 6.3 Tabella delle sessioni
 
 ```python
-self._sessions: dict[str, str] = {}   # session_id → host_peer_id
-self._peers: dict[str, RelayPeer] = {} # peer_id → RelayPeer
+@dataclass
+class SessionState:
+    session_id: str
+    host_peer_id: str
+    guests: set[str] = field(default_factory=set)
+    created_at: float = field(default_factory=time.time)
+
+self._sessions: dict[str, SessionState] = {}  # session_id → SessionState
+self._peers: dict[str, RelayPeer] = {}        # peer_id → RelayPeer
 ```
 
-Esempio di stato interno con due peer connessi e abbinati:
+Esempio di stato interno con un host multi-viewer e due guest:
 
 ```python
 _peers = {
-    "peer-abc": RelayPeer(peer_id="peer-abc", session_id="123 456 789",
-                          paired_peer_id="peer-def", ...),
-    "peer-def": RelayPeer(peer_id="peer-def", session_id="123 456 789",
-                          paired_peer_id="peer-abc", ...),
+    "dev-host": RelayPeer(peer_id="dev-host", session_id="123 456 789",
+                          session_ids={"123 456 789"}, ...),
+    "peer-7": RelayPeer(peer_id="peer-7", session_id="123 456 789",
+                        host_peer_id="dev-host", ...),
+    "peer-8": RelayPeer(peer_id="peer-8", session_id="123 456 789",
+                        host_peer_id="dev-host", ...),
 }
 _sessions = {
-    "123 456 789": "peer-abc",  # host della sessione
+    "123 456 789": SessionState("123 456 789", "dev-host",
+                                 guests={"peer-7", "peer-8"}),
 }
 ```
+
+`paired_peer_id` resta come specchio di compatibilità: sul guest punta
+all'host, sull'host all'ultimo guest abbinato. Il routing multi-guest usa
+`SessionState.guests`.
 
 ### 6.4 Schema di routing dei messaggi
 
@@ -408,10 +447,16 @@ _sessions = {
      Crea/join     Estrae inner_type
      sessione      e inner_payload
                    Ricostruisce Message
-                   Invia al peer abbinato
+                   Invia al destinatario
 ```
 
-**Comportamento default:** Se un messaggio ricevuto non è `RELAY_REGISTER`, `RELAY_ROUTE`, `PING` o `DISCONNECT`, e il peer ha un `paired_peer_id`, il messaggio viene automaticamente forwardato al peer abbinato. Questo permette a qualsiasi tipo di messaggio del protocollo OpenDesk (video, input, clipboard, file, chat...) di transitare attraverso il relay senza modifiche.
+**Comportamento default:** Se un messaggio ricevuto non è `RELAY_REGISTER`,
+`RELAY_ROUTE`, `PING` o `DISCONNECT`, il relay lo forwarda al peer risolto da
+`_resolve_targets`: guest → host; host → guest indicato da `to`, oppure
+l'unico guest, oppure `ERROR 400` se i guest sono più di uno. Questo permette
+a qualsiasi tipo di messaggio del protocollo OpenDesk (video, input,
+clipboard, file, chat...) di transitare attraverso il relay senza modifiche,
+anche in sessioni multi-viewer.
 
 ---
 
@@ -421,10 +466,12 @@ Il relay utilizza i seguenti codici di errore (standardizzati in `MessageType.ER
 
 | Codice | Significato | Causa |
 |---|---|---|
+| `400` | Ambiguous target / Unknown target peer | Un host con più guest ha inviato un frame senza `to` (e `broadcast_when_ambiguous` è `false`), oppure `to` non corrisponde a un guest della sessione |
 | `404` | Session not found | Il session ID specificato non esiste (guest tenta di unirsi a sessione inesistente) |
-| `409` | Device already paired with another peer | L'host è già accoppiato con un peer **attivo**.  Se il vecchio pairing è *stale* (chiusura brutale) il server lo rimuove automaticamente e il join riesce: il 409 non è più un blocco persistente.  Il client lo traduce in "This device is already connected to another computer" |
-| `410` | Host disconnected | L'host della sessione si è disconnesso prima che il guest si unisse |
-| `410` | Peer disconnected | Il peer abbinato si è disconnesso (inviato al peer superstite) |
+| `409` | Device already paired with another peer | La sessione ha già raggiunto `relay.max_guests_per_session` guest. Con il default `1` coincide con il caso storico. I guest *stale* (chiusura brutale) vengono rimossi automaticamente prima di valutare la capienza, quindi il 409 è emesso solo per guest ancora attivi. Il client lo traduce in "This device is already connected to another computer" |
+| `410` | Host disconnected | L'host della sessione si è disconnesso; inviato a **tutti** i guest della sessione |
+| `410` | Peer disconnected | Il peer abbinato si è disconnesso (inviato al peer superstite; in multi-viewer gli altri guest restano abbinati) |
+| `410` | Peer reconnected / Host reconnected | Un device con lo stesso `device_id` si è riconnesso (takeover): sessioni e guest vengono migrati sul nuovo socket |
 
 ---
 

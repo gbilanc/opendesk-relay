@@ -43,6 +43,12 @@ AUTH_FORWARD_TYPES = frozenset({
 #: considered unresponsive and disconnected instead of growing memory.
 _SEND_QUEUE_MAXSIZE = 256
 
+
+def _is_writable(peer: RelayPeer) -> bool:
+    """Whether ``peer`` still has a usable socket (``None`` in tests)."""
+    writer = peer.writer
+    return writer is not None and not writer.is_closing()
+
 # ---------------------------------------------------------------------------
 # Peer state
 # ---------------------------------------------------------------------------
@@ -56,10 +62,18 @@ class RelayPeer:
     writer: asyncio.StreamWriter
     reader: asyncio.StreamReader
     session_id: str = ""
+    #: Sessions this peer is part of. A host may own several sessions; a
+    #: guest is normally in exactly one.
+    session_ids: set[str] = field(default_factory=set)
+    #: Set on the guest side: the host it is paired with.
+    host_peer_id: str | None = None
     device_id: str = ""
     device_name: str = ""
     last_activity: float = field(default_factory=time.time)
     authenticated: bool = False
+    #: Compat mirror of the pairing partner: on the guest side it is the
+    #: host, on the host side the most recently paired guest. Multi-guest
+    #: routing uses :attr:`session_ids` + :attr:`PairingManager.sessions`.
     paired_peer_id: str | None = None
     address: str = ""
     #: True once the peer has sent RELAY_REGISTER. Until then a stricter
@@ -141,8 +155,8 @@ class RelayServer:
     # tests and external code can still use ``server._sessions`` etc.
 
     @property
-    def _sessions(self) -> dict[str, str]:
-        """Session registry (session_id → host_peer_id)."""
+    def _sessions(self) -> dict[str, Any]:
+        """Session registry (session_id → SessionState)."""
         return self.pairing.sessions
 
     @property
@@ -288,6 +302,12 @@ class RelayServer:
         logger.info("Shutting down relay server...")
 
         for peer in list(self._peers.values()):
+            # Stop the writer task first: a pending drain() would otherwise
+            # outlive the loop and surface as an unhandled task at shutdown.
+            if peer.send_task is not None and not peer.send_task.done():
+                with contextlib.suppress(asyncio.QueueFull):
+                    peer.send_queue.put_nowait(None)
+                peer.send_task.cancel()
             try:
                 peer.writer.close()
             except Exception:
@@ -521,38 +541,111 @@ class RelayServer:
             logger.debug("[%s] → DISCONNECT requested: %s", peer.peer_id, reason)
             raise ConnectionError(f"Peer requested disconnect: {reason}")
         elif msg_type in AUTH_FORWARD_TYPES:
-            # Forward auth handshake messages verbatim to the paired peer.
-            target_id = peer.paired_peer_id
-            logger.debug("[%s] → %s forwarding to paired=%s", peer.peer_id, type_name, target_id)
-            if target_id:
-                target = self._peers.get(target_id)
-                if target:
-                    await self._send(target, msg)
-                    self.metrics.on_message_forwarded(type_name)
-                else:
-                    logger.warning("[%s] %s: paired peer %s not found", peer.peer_id, type_name, target_id)
-            else:
+            # Forward auth handshake messages verbatim to the peer that the
+            # handshake belongs to (guest → host, host → targeted guest).
+            targets, error = self._resolve_targets(peer, payload)
+            logger.debug("[%s] → %s forwarding to %s (error=%s)",
+                         peer.peer_id, type_name,
+                         [t.peer_id for t in targets], error)
+            if error is not None:
+                await self._send(peer, Message.error(400, error))
+                self.metrics.on_error(400)
+            elif not targets:
                 logger.warning("[%s] %s: not paired, cannot forward", peer.peer_id, type_name)
+            for target in targets:
+                await self._send(target, msg)
+                self.metrics.on_message_forwarded(type_name)
         else:
-            # Forward to paired peer if any
-            if peer.paired_peer_id:
-                paired = self._peers.get(peer.paired_peer_id)
-                if paired:
-                    logger.debug("[%s] → forwarding 0x%02x (%s) to %s",
-                                 peer.peer_id, type_value, type_name, peer.paired_peer_id)
-                    await self._send(paired, msg)
-                    self.metrics.on_message_forwarded(type_name)
-                else:
-                    logger.warning(
-                        "[%s] Cannot forward 0x%02x (%s): paired peer %s not found in _peers (keys=%s)",
-                        peer.peer_id, type_value, type_name, peer.paired_peer_id,
-                        list(self._peers.keys()),
-                    )
-            else:
+            targets, error = self._resolve_targets(peer, payload)
+            if error is not None:
+                logger.warning("[%s] Cannot forward 0x%02x (%s): %s",
+                               peer.peer_id, type_value, type_name, error)
+                await self._send(peer, Message.error(400, error))
+                self.metrics.on_error(400)
+            elif not targets:
                 logger.warning(
                     "[%s] Unhandled message 0x%02x (%s): not paired with anyone",
                     peer.peer_id, type_value, type_name,
                 )
+            for target in targets:
+                logger.debug("[%s] → forwarding 0x%02x (%s) to %s",
+                             peer.peer_id, type_value, type_name, target.peer_id)
+                await self._send(target, msg)
+                self.metrics.on_message_forwarded(type_name)
+
+    # ── target resolution ───────────────────────────────────────────
+
+    def _resolve_targets(
+        self, peer: RelayPeer, payload: dict
+    ) -> tuple[list[RelayPeer], str | None]:
+        """Resolve the delivery target(s) for a forwarded frame.
+
+        - guest → host: unambiguous (single ``host_peer_id``);
+        - host → guest: ``to``/``target_peer_id`` selects the viewer. Without
+          it a single guest is used; with several guests the frame is refused
+          (``ERROR 400``) unless ``relay.broadcast_when_ambiguous`` is set.
+
+        Returns ``(targets, error)``; ``error`` is a client-facing message.
+        """
+        to = payload.get("to") or payload.get("target_peer_id") or ""
+
+        # A peer is a host when it owns at least one session; only then the
+        # compat ``paired_peer_id`` field (which mirrors the last guest) must
+        # not be mistaken for a guest→host direction.
+        is_host = any(
+            sess is not None and sess.host_peer_id == peer.peer_id
+            for sess in (self.pairing.sessions.get(sid) for sid in peer.session_ids)
+        )
+        host_id = None if is_host else (
+            peer.host_peer_id or (peer.paired_peer_id if peer.session_id else None)
+        )
+        if host_id:
+            host = self._peers.get(host_id)
+            if host is None:
+                return [], "Host disconnected"
+            if to and to != host.peer_id:
+                return [], f"Unknown target peer {to!r}"
+            return [host], None
+
+        # Host side: gather the live guests of all owned sessions.
+        guests: dict[str, RelayPeer] = {}
+        for sid in peer.session_ids:
+            sess = self.pairing.sessions.get(sid)
+            if sess is None or sess.host_peer_id != peer.peer_id:
+                continue
+            for gid in sess.guests:
+                guest = self._peers.get(gid)
+                if guest is not None and _is_writable(guest):
+                    guests[gid] = guest
+
+        if to:
+            target = guests.get(to)
+            if target is None:
+                # Legacy manual state: paired peer not tracked in a session.
+                legacy = self._peers.get(to)
+                if legacy is not None and legacy.paired_peer_id == peer.peer_id:
+                    target = legacy
+            if target is None:
+                logger.warning("[%s] Unknown target peer %r (known=%s)",
+                               peer.peer_id, to, list(guests))
+                return [], f"Unknown target peer {to!r}"
+            return [target], None
+
+        if len(guests) == 1:
+            return [next(iter(guests.values()))], None
+        if len(guests) > 1:
+            if self.config.relay.broadcast_when_ambiguous:
+                logger.debug("[%s] Ambiguous target: broadcasting to %d guests",
+                             peer.peer_id, len(guests))
+                return list(guests.values()), None
+            return [], "Ambiguous target: 'to' required with multiple guests"
+
+        # Legacy single-connection state built by hand or before takeover.
+        if peer.paired_peer_id:
+            legacy = self._peers.get(peer.paired_peer_id)
+            if legacy is not None:
+                return [legacy], None
+        return [], None
 
     # ── message routing ─────────────────────────────────────────────
 
@@ -563,6 +656,7 @@ class RelayServer:
                 "device_id": p.device_id,
                 "device_name": p.device_name or p.device_id[:8],
                 "session_id": p.session_id,
+                "session_ids": sorted(p.session_ids),
             }
             for p in self._devices.values()
             if p.device_id and p.writer and not p.writer.is_closing()
@@ -577,19 +671,22 @@ class RelayServer:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _handle_route(self, peer: RelayPeer, payload: dict) -> None:
-        """Forward a message to the paired peer."""
-        if not peer.paired_peer_id:
-            logger.debug("[%s] RELAY_ROUTE: not paired, dropping", peer.peer_id)
+        """Forward a (possibly encapsulated) message to its target peer(s)."""
+        targets, error = self._resolve_targets(peer, payload)
+        if error is not None:
+            logger.warning("[%s] RELAY_ROUTE refused: %s", peer.peer_id, error)
+            await self._send(peer, Message.error(400, error))
+            self.metrics.on_error(400)
             return
-
-        target = self._peers.get(peer.paired_peer_id)
-        if target is None:
-            logger.warning("[%s] RELAY_ROUTE: paired peer %s not found (peers=%s)",
-                           peer.peer_id, peer.paired_peer_id, list(self._peers.keys()))
+        if not targets:
+            logger.debug("[%s] RELAY_ROUTE: no target, dropping", peer.peer_id)
             return
 
         inner_type = payload.get("inner_type", 0)
-        inner_payload = payload.get("inner_payload", {})
+        inner_payload = dict(payload.get("inner_payload") or {})
+        # Routing metadata is relay-only: never leak it to the peer.
+        inner_payload.pop("to", None)
+        inner_payload.pop("target_peer_id", None)
 
         # Use raw int for inner type — the receiving peer has the full
         # MessageType enum and will decode it correctly.
@@ -600,10 +697,11 @@ class RelayServer:
         except ValueError:
             inner_name = f"0x{inner_type:02x}"
 
-        logger.debug("[%s] RELAY_ROUTE: wrapping inner_type=0x%02x (%s) → %s",
-                     peer.peer_id, inner_type, inner_name, peer.paired_peer_id)
-        await self._send(target, inner_msg)
-        self.metrics.on_message_forwarded(inner_name)
+        for target in targets:
+            logger.debug("[%s] RELAY_ROUTE: wrapping inner_type=0x%02x (%s) → %s",
+                         peer.peer_id, inner_type, inner_name, target.peer_id)
+            await self._send(target, inner_msg)
+            self.metrics.on_message_forwarded(inner_name)
 
     # ── utilities ───────────────────────────────────────────────────
 
@@ -613,6 +711,14 @@ class RelayServer:
         Actual socket I/O happens in :meth:`_send_loop`; a full queue means
         the peer is not consuming fast enough and is disconnected.
         """
+        if peer.writer is None:  # hand-built peer (tests) — nothing to write
+            logger.debug("[%s] _send without socket, dropping type=%s",
+                         peer.peer_id, getattr(msg.type, 'name', msg.type))
+            return
+        if peer.peer_id not in self._peers:
+            logger.debug("[%s] _send to removed peer, dropping type=%s",
+                         peer.peer_id, getattr(msg.type, 'name', msg.type))
+            return
         if peer.send_task is None or peer.send_task.done():
             peer.send_task = asyncio.create_task(self._send_loop(peer))
         try:
@@ -625,8 +731,7 @@ class RelayServer:
                 "[%s] ❌ Send queue full (%d frames) — peer too slow, disconnecting",
                 peer.peer_id, peer.send_queue.maxsize,
             )
-            self._force_unpair(peer)
-            self._remove_peer(peer.peer_id)
+            self._remove_peer(peer.peer_id, peer=peer)
 
     async def _send_loop(self, peer: RelayPeer) -> None:
         """Drain ``peer.send_queue`` to the socket, one frame at a time."""
@@ -648,33 +753,52 @@ class RelayServer:
             except ConnectionError as e:
                 logger.warning("[%s] ❌ Send failed (connection closed): type=0x%02x (%s) err=%s",
                                peer.peer_id, type_value, type_name, e)
-                # Scollare ENTRAMBI i peer prima del pop: se eliminassimo
-                # solo il destinatario, il controllore resterebbe "paired"
-                # verso un peer fantasma e i nuovi join prenderebbero 409.
-                self._force_unpair(peer)
+                # _remove_peer detaches this peer from its sessions and
+                # notifies every partner still alive.
                 self._remove_peer(peer.peer_id, peer=peer)
                 break
             except Exception as e:
                 logger.exception("[%s] ❌ Send failed: type=0x%02x (%s) err=%s",
                                  peer.peer_id, type_value, type_name, e)
-                self._force_unpair(peer)
                 self._remove_peer(peer.peer_id, peer=peer)
                 break
 
     def _force_unpair(self, peer: RelayPeer) -> None:
-        """Scolla ``peer`` e il suo controllore (reciproco, se coerente).
+        """Detach ``peer`` from its sessions without harming other partners.
 
-        Usato dai failure handler di ``_send``: poppare il solo destinatario
-        lascerebbe l'altro con ``paired_peer_id`` verso un fantasma.
-        Non toccare ``paired_peer_id`` di controllori che puntano ad altri
-        (race: pairing già sostituito).
+        A host with several guests is unpaired from all of them only when the
+        host itself is going away; a single guest failure leaves the other
+        viewers untouched. The legacy ``paired_peer_id`` mirror is kept in sync
+        with the first remaining guest (if any).
         """
-        if peer.paired_peer_id is None:
-            return
-        other = self._peers.get(peer.paired_peer_id)
-        if other is not None and other.paired_peer_id == peer.peer_id:
-            other.paired_peer_id = None
-        peer.paired_peer_id = None
+        for sid in list(peer.session_ids):
+            sess = self.pairing.sessions.get(sid)
+            if sess is None:
+                continue
+            if sess.host_peer_id == peer.peer_id:
+                for gid in list(sess.guests):
+                    guest = self._peers.get(gid)
+                    if guest is not None:
+                        if guest.paired_peer_id == peer.peer_id:
+                            guest.paired_peer_id = None
+                        if guest.host_peer_id == peer.peer_id:
+                            guest.host_peer_id = None
+                    sess.guests.discard(gid)
+                continue
+            if peer.peer_id in sess.guests:
+                sess.guests.discard(peer.peer_id)
+                host = self._peers.get(sess.host_peer_id)
+                if host is not None and host.paired_peer_id == peer.peer_id:
+                    remaining = [g for g in sess.guests if g in self._peers]
+                    host.paired_peer_id = remaining[0] if remaining else None
+
+        # Legacy reciprocal single pairing.
+        if peer.paired_peer_id:
+            other = self._peers.get(peer.paired_peer_id)
+            if other is not None and other.paired_peer_id == peer.peer_id:
+                other.paired_peer_id = None
+            peer.paired_peer_id = None
+        peer.host_peer_id = None
 
     def _remove_peer(self, peer_id: str, peer: RelayPeer | None = None) -> None:
         """Remove a peer and clean up associated state.
@@ -735,43 +859,66 @@ class RelayServer:
             logger.debug("[%s] Device '%s' not in _devices or points to different peer",
                          peer_id, peer.device_id)
 
-        # Notify paired peer
-        if peer.paired_peer_id:
-            logger.debug("[%s] Peer was paired with %s, notifying them", peer_id, peer.paired_peer_id)
-            paired = self._peers.get(peer.paired_peer_id)
-            if paired:
-                # Only unpair if the paired peer still points back to us
-                # This prevents breaking a newer pairing (race condition fix)
-                if paired.paired_peer_id == peer_id:
-                    logger.debug("[%s] Unpairing %s (paired.paired was %s)",
-                                 peer_id, peer.paired_peer_id, paired.paired_peer_id)
-                    paired.paired_peer_id = None
-                else:
-                    logger.debug("[%s] Not unpairing %s: paired_peer_id changed to %s",
-                                 peer_id, peer.paired_peer_id, paired.paired_peer_id)
-                asyncio.ensure_future(
-                    self._send(
-                        paired,
-                        Message.error(410, "Peer disconnected"),
-                    )
-                )
-            else:
-                logger.debug("[%s] Paired peer %s no longer in _peers",
-                             peer_id, peer.paired_peer_id)
-        else:
-            logger.debug("[%s] Peer was not paired with anyone", peer_id)
-
-        # Remove session if host
+        # ── Host role: close every session owned by this peer ──
+        candidate_sessions = set(peer.session_ids)
         if peer.session_id:
-            current_host = self._sessions.get(peer.session_id)
-            if current_host == peer_id:
-                logger.debug("[%s] Removing session %s (was host)", peer_id, peer.session_id)
-                del self._sessions[peer.session_id]
-                self.metrics.on_session_closed()
-                logger.info("[%s] Session %s closed", peer_id, peer.session_id)
-            else:
-                logger.debug("[%s] Session %s exists but host is %s (not us)",
-                             peer_id, peer.session_id, current_host)
+            candidate_sessions.add(peer.session_id)
+        notified: set[str] = set()
+        for sid in candidate_sessions:
+            sess = self.pairing.sessions.get(sid)
+            if sess is None or sess.host_peer_id != peer_id:
+                continue
+            logger.debug("[%s] Closing session %s (was host)", peer_id, sid)
+            for gid in list(sess.guests):
+                guest = self._peers.get(gid)
+                sess.guests.discard(gid)
+                if guest is None:
+                    continue
+                guest.host_peer_id = None
+                guest.session_ids.discard(sid)
+                if guest.session_id == sid:
+                    guest.session_id = ""
+                if guest.paired_peer_id == peer_id:
+                    guest.paired_peer_id = None
+                notified.add(gid)
+                asyncio.ensure_future(
+                    self._send(guest, Message.error(410, "Host disconnected")),
+                )
+            self.pairing.sessions.pop(sid, None)
+            self.metrics.on_session_closed()
+            logger.info("[%s] Session %s closed", peer_id, sid)
+
+        # ── Guest role: leave every session, notify its host ──
+        for sid in candidate_sessions:
+            sess = self.pairing.sessions.get(sid)
+            if sess is None or peer_id not in sess.guests:
+                continue
+            sess.guests.discard(peer_id)
+            host = self._peers.get(sess.host_peer_id)
+            if host is None:
+                continue
+            if host.paired_peer_id == peer_id:
+                remaining = [g for g in sess.guests if g in self._peers]
+                host.paired_peer_id = remaining[0] if remaining else None
+            if sid in host.session_ids and host.peer_id not in notified:
+                notified.add(host.peer_id)
+                asyncio.ensure_future(
+                    self._send(host, Message.error(410, "Peer disconnected")),
+                )
+        peer.session_ids.clear()
+        peer.host_peer_id = None
+
+        # ── Legacy single pairing not tracked in a session ──
+        if peer.paired_peer_id and peer.paired_peer_id not in notified:
+            paired = self._peers.get(peer.paired_peer_id)
+            if paired is not None:
+                if paired.paired_peer_id == peer_id:
+                    paired.paired_peer_id = None
+                if paired.peer_id not in notified:
+                    asyncio.ensure_future(
+                        self._send(paired, Message.error(410, "Peer disconnected")),
+                    )
+        peer.paired_peer_id = None
 
         # Broadcast updated device list
         if was_device:

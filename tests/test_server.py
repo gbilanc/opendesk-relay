@@ -11,6 +11,7 @@ import pytest
 
 from relay_server.auth import RelayAuth
 from relay_server.config import Config
+from relay_server.pairing import SessionState
 from relay_server.protocol import Message, MessageType
 from relay_server.server import RelayPeer, RelayServer
 
@@ -310,9 +311,13 @@ class TestStalePairingSelfHeal:
         dead = self._mk_peer("guest-dead", last_activity=time.time() - 99999)
         host.paired_peer_id = "guest-dead"
         dead.paired_peer_id = "host-1"
-        server._peers.update({"host-1": host, "guest-dead": dead})
-        server._sessions["123 456 789"] = "host-1"
+        host.session_ids.add("123 456 789")
+        host.session_id = "123 456 789"
         dead.session_id = "123 456 789"
+        server._peers.update({"host-1": host, "guest-dead": dead})
+        server._sessions["123 456 789"] = SessionState(
+            "123 456 789", "host-1", {"guest-dead"},
+        )
 
         assert server._drop_stale_paired(host) is True
         assert host.paired_peer_id is None
@@ -324,7 +329,13 @@ class TestStalePairingSelfHeal:
         alive = self._mk_peer("guest-alive")
         host.paired_peer_id = "guest-alive"
         alive.paired_peer_id = "host-1"
+        host.session_ids.add("123 456 789")
+        host.session_id = "123 456 789"
+        alive.session_id = "123 456 789"
         server._peers.update({"host-1": host, "guest-alive": alive})
+        server._sessions["123 456 789"] = SessionState(
+            "123 456 789", "host-1", {"guest-alive"},
+        )
 
         assert server._drop_stale_paired(host) is False
         assert host.paired_peer_id == "guest-alive"
@@ -335,11 +346,15 @@ class TestStalePairingSelfHeal:
         """Host paired con peer morto → nuovo guest si accoppia, niente 409."""
         host = self._mk_peer("host-1")
         host.session_id = "123 456 789"
+        host.session_ids.add("123 456 789")
         dead = self._mk_peer("guest-dead", last_activity=time.time() - 99999)
+        dead.session_id = "123 456 789"
         host.paired_peer_id = "guest-dead"
         dead.paired_peer_id = "host-1"
         server._peers.update({"host-1": host, "guest-dead": dead})
-        server._sessions["123 456 789"] = "host-1"
+        server._sessions["123 456 789"] = SessionState(
+            "123 456 789", "host-1", {"guest-dead"},
+        )
 
         sent: list[tuple[str, Message]] = []
 
@@ -363,11 +378,15 @@ class TestStalePairingSelfHeal:
     async def test_join_live_pairing_still_refused_409(self, server: RelayServer) -> None:
         host = self._mk_peer("host-1")
         host.session_id = "123 456 789"
+        host.session_ids.add("123 456 789")
         alive = self._mk_peer("guest-alive")
+        alive.session_id = "123 456 789"
         host.paired_peer_id = "guest-alive"
         alive.paired_peer_id = "host-1"
         server._peers.update({"host-1": host, "guest-alive": alive})
-        server._sessions["123 456 789"] = "host-1"
+        server._sessions["123 456 789"] = SessionState(
+            "123 456 789", "host-1", {"guest-alive"},
+        )
 
         sent: list[tuple[str, Message]] = []
 
