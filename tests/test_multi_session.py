@@ -466,3 +466,63 @@ class TestMultiGuestIntegration:
             g1, Message.relay_route(0x70, {"seq": 1}),
         )
         assert [m for pid, m in sent if pid == "dev-h"]
+
+
+class TestOrphanSessionReaping:
+    @pytest.mark.asyncio
+    async def test_reap_detaches_guests(
+        self, server: RelayServer, sent: list[tuple[str, Message]]
+    ) -> None:
+        host, guests, sid = await _register_multi(server, 2)
+        # Simulate a crashed host: gone from the registry, session left behind.
+        server._peers.pop(host.peer_id)
+        sent.clear()
+
+        removed = server._reap_orphan_sessions()
+        await asyncio.sleep(0)  # let the scheduled 410 sends run
+
+        assert removed == 1
+        assert sid not in server._sessions
+        for guest in guests:
+            assert guest.host_peer_id is None
+            assert sid not in guest.session_ids
+            assert guest.session_id == ""
+        errors = [m for _pid, m in sent if m.type == MessageType.ERROR]
+        assert len(errors) == 2
+        assert all(m.payload.get("code") == 410 for m in errors)
+
+    @pytest.mark.asyncio
+    async def test_remove_peer_with_stale_transient_id(
+        self, server: RelayServer, sent: list[tuple[str, Message]]
+    ) -> None:
+        """_remove_peer must resolve the canonical device_id key."""
+        host = _peer(server, "peer-1")
+        await server._handle_register(host, {"device_id": "dev-1"})
+        sid = host.session_id
+        assert "dev-1" in server._peers and "peer-1" not in server._peers
+
+        # _handle_client used to pass the transient local id here.
+        server._remove_peer("peer-1", peer=host)
+
+        assert server._peers == {}
+        assert sid not in server._sessions
+        assert "dev-1" not in server._devices
+
+    @pytest.mark.asyncio
+    async def test_takeover_then_disconnect_leaves_no_session(
+        self, server: RelayServer, sent: list[tuple[str, Message]]
+    ) -> None:
+        host = _peer(server, "peer-1")
+        await server._handle_register(host, {"device_id": "dev-1"})
+        sid = host.session_id
+
+        new_host = _peer(server, "peer-2")
+        await server._handle_register(new_host, {"device_id": "dev-1"})
+        assert sid in server._sessions
+
+        # Same stale-id scenario: the finally block still holds "peer-2".
+        server._remove_peer("peer-2", peer=new_host)
+
+        assert server._peers == {}
+        assert server._sessions == {}
+        assert server._devices == {}

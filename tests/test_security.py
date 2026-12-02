@@ -263,3 +263,42 @@ class TestStableDeviceId:
             host_w.close()
         finally:
             await _stop_server(server)
+
+
+class TestDisconnectCleanup:
+    @pytest.mark.asyncio
+    async def test_device_disconnect_cleans_peer_and_session(self, config: Config) -> None:
+        """A device_id peer closing the socket must not leave state behind.
+
+        Regression: ``_handle_client`` used to call ``_remove_peer`` with the
+        transient ``peer-N`` id, which no longer matched the registry key
+        (``device_id``) after the rekey: peer, session and device lingered
+        until the 120s timeout.
+        """
+        server = RelayServer(config=config)
+        try:
+            port = await _start_server(server)
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            Message.write(writer, Message.relay_register(
+                device_id="dev-clean", device_name="Clean"))
+            await writer.drain()
+            resp = await asyncio.wait_for(Message.from_reader(reader), timeout=5)
+            session_id = resp.payload["session_id"]
+
+            assert "dev-clean" in server._peers
+            assert session_id in server._sessions
+
+            writer.close()
+            await writer.wait_closed()
+
+            deadline = asyncio.get_running_loop().time() + 5
+            while asyncio.get_running_loop().time() < deadline:
+                if not server._peers and not server._sessions:
+                    break
+                await asyncio.sleep(0.05)
+
+            assert server._peers == {}
+            assert server._sessions == {}
+            assert server._devices == {}
+        finally:
+            await _stop_server(server)

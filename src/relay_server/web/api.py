@@ -82,6 +82,18 @@ def _get_server(request: Request) -> RelayServer:
     return request.app.state.server
 
 
+def _is_live(peer: Any) -> bool:
+    """Whether ``peer`` still has a usable socket (``None`` in tests)."""
+    writer = getattr(peer, "writer", None)
+    return writer is None or not writer.is_closing()
+
+
+def _session_is_live(server: RelayServer, state: Any) -> bool:
+    """A session is live only while its host peer is connected."""
+    host = server._peers.get(state.host_peer_id)
+    return host is not None and _is_live(host)
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -99,9 +111,11 @@ async def get_status(
     return {
         "version": __import__("relay_server", fromlist=["__version__"]).__version__,
         "uptime_seconds": collector.uptime_seconds,
-        "connections_active": len(server._peers),
-        "sessions_active": len(server._sessions),
-        "devices_online": len(server._devices),
+        "connections_active": sum(1 for p in server._peers.values() if _is_live(p)),
+        "sessions_active": sum(
+            1 for st in server._sessions.values() if _session_is_live(server, st)
+        ),
+        "devices_online": sum(1 for p in server._devices.values() if _is_live(p)),
         "config": {
             "relay_host": server.config.server.host,
             "relay_port": server.config.server.port,
@@ -122,6 +136,8 @@ async def get_peers(
     now = time.time()
     peers = []
     for pid, peer in server._peers.items():
+        if not _is_live(peer):
+            continue
         # A host may serve several guests at once: expose them all, keeping
         # ``paired_with`` as a comma-separated list for backward compatibility.
         partners: list[str] = []
@@ -161,6 +177,10 @@ async def get_sessions(
     sessions = []
     for sid, state in server._sessions.items():
         host_peer = server._peers.get(state.host_peer_id)
+        if host_peer is None or not _is_live(host_peer):
+            # Host disconnected: the session is stale (the server reaps it on
+            # the next cleanup tick) — don't report it as active.
+            continue
         guests = []
         for gid in sorted(state.guests):
             guest = server._peers.get(gid)

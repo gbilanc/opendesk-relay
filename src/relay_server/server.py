@@ -470,10 +470,19 @@ class RelayServer:
             logger.exception("[%s] ❌ Exception in _peer_loop: %s", peer_id, e)
             self.metrics.on_error(500)
         finally:
-            logger.debug("[%s] Entering _remove_peer from _handle_client finally block", peer_id)
-            self._remove_peer(peer_id, peer=peer)
+            # ``peer.peer_id`` may differ from the transient ``peer_id`` local
+            # after the stable device-id rekey: always use the canonical id, a
+            # mismatch here silently leaks peers, sessions and devices.
+            logger.debug(
+                "[%s] Entering _remove_peer from _handle_client finally block",
+                peer.peer_id,
+            )
+            self._remove_peer(peer.peer_id, peer=peer)
             self.metrics.on_disconnection()
-            logger.debug("[%s] Peer fully cleaned up (total_peers=%d)", peer_id, len(self._peers))
+            logger.debug(
+                "[%s] Peer fully cleaned up (total_peers=%d)",
+                peer.peer_id, len(self._peers),
+            )
 
     async def _peer_loop(self, peer: RelayPeer) -> None:
         """Main loop for an individual peer."""
@@ -809,6 +818,11 @@ class RelayServer:
         and the replacement peer's state is left untouched.
         """
         current = self._peers.get(peer_id)
+        # The caller may still hold the transient ``peer-N`` id while the
+        # registry key is the stable ``device_id`` (see _rekey_to_device).
+        if current is None and peer is not None:
+            peer_id = peer.peer_id
+            current = self._peers.get(peer_id)
         if peer is not None and current is not None and current is not peer:
             logger.debug(
                 "[remove] Registry entry for '%s' was replaced (takeover); "
@@ -820,11 +834,15 @@ class RelayServer:
             except Exception as e:
                 logger.debug("[%s] Error closing replaced writer: %s", peer_id, e)
             return
-        peer = self._peers.pop(peer_id, None)
-        if peer is None:
+        registered = self._peers.pop(peer_id, None)
+        if registered is not None:
+            peer = registered
+        elif peer is None or peer.peer_id in self._peers:
             logger.debug("[remove] Peer '%s' not found in _peers (already removed? keys=%s)",
                          peer_id, list(self._peers.keys()))
             return
+        # else: object no longer registered anywhere, but cleanup is
+        # idempotent and still needed to detach any session/guest left over.
 
         logger.info(
             "[%s] REMOVE peer: device=%s session=%s paired=%s was_auth=%s",
@@ -920,6 +938,10 @@ class RelayServer:
                     )
         peer.paired_peer_id = None
 
+        # Drop any session whose host vanished without going through the
+        # notification path above (races, legacy state, takeovers).
+        self._reap_orphan_sessions()
+
         # Broadcast updated device list
         if was_device:
             logger.debug("[%s] Broadcasting updated device list after removal", peer_id)
@@ -927,6 +949,47 @@ class RelayServer:
 
         logger.info("[%s] ✅ Peer fully removed (total_peers=%d, total_sessions=%d, total_devices=%d)",
                     peer_id, len(self._peers), len(self._sessions), len(self._devices))
+
+    def _reap_orphan_sessions(self) -> int:
+        """Drop sessions whose host is no longer connected/writable.
+
+        Sessions are normally closed by :meth:`_remove_peer` when their host
+        goes away, but legacy state, takeovers and races can leave a session
+        whose ``host_peer_id`` is not in ``_peers`` anymore. Such sessions are
+        invisible in the peer list yet still shown as active: reap them and
+        detach/notify their guests.
+        """
+        removed = 0
+        for sid, sess in list(self.pairing.sessions.items()):
+            host = self._peers.get(sess.host_peer_id)
+            # ``writer is None`` means a hand-built peer (tests): treat it as
+            # live, only ``is_closing()`` proves the socket is gone.
+            if host is not None and (
+                host.writer is None or not host.writer.is_closing()
+            ):
+                continue
+            for gid in list(sess.guests):
+                guest = self._peers.get(gid)
+                sess.guests.discard(gid)
+                if guest is None:
+                    continue
+                guest.host_peer_id = None
+                guest.session_ids.discard(sid)
+                if guest.session_id == sid:
+                    guest.session_id = ""
+                if guest.paired_peer_id == sess.host_peer_id:
+                    guest.paired_peer_id = None
+                asyncio.ensure_future(
+                    self._send(guest, Message.error(410, "Host disconnected")),
+                )
+            self.pairing.sessions.pop(sid, None)
+            self.metrics.on_session_closed()
+            logger.info(
+                "[reaper] Orphan session %s removed (host %s offline)",
+                sid, sess.host_peer_id,
+            )
+            removed += 1
+        return removed
 
     # ── diagnostics ─────────────────────────────────────────────────
 
@@ -960,10 +1023,12 @@ class RelayServer:
             now = time.time()
             self._debug_state(f"cleanup tick (next in {ping_interval}s)")
 
-            # Clean stale peers
+            # Clean stale peers: inactive *or* with a dead/absent socket
             stale = [
                 pid for pid, p in self._peers.items()
-                if now - p.last_activity > peer_timeout
+                if p.writer is None
+                or p.writer.is_closing()
+                or now - p.last_activity > peer_timeout
             ]
             if stale:
                 logger.warning(
@@ -983,6 +1048,10 @@ class RelayServer:
                     except Exception:
                         pass
                     self._remove_peer(pid, peer=peer)
+
+            # Reap sessions left without a live host
+            if self._reap_orphan_sessions():
+                self._debug_state("after orphan-session reap")
 
             # Clean expired sessions
             expired_count = self._auth.cleanup_expired()

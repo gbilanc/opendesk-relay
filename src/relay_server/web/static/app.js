@@ -262,6 +262,12 @@ async function refresh() {
         updateDevices(devices);
         updateInfo(status, peers);
 
+        // Keep the cards consistent with the tables actually rendered: the
+        // status counters come from the server state, which may lag behind
+        // the per-item endpoints during a cleanup tick.
+        dom.peerCount.textContent = peers.length;
+        dom.sessionCount.textContent = sessions.length;
+
         dom.refreshInfo.textContent = `Last updated: ${new Date().toLocaleTimeString()} · Auto-refresh every 3s`;
     } catch (err) {
         console.error('Refresh failed:', err);
